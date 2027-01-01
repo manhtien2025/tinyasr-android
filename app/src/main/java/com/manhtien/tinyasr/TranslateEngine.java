@@ -80,18 +80,30 @@ final class TranslateEngine {
                 backend = "CPU";
                 return true;
             } catch (Throwable cpuErr) {
-                lastError = String.valueOf(gpuErr.getMessage()) + " / " + cpuErr.getMessage();
+                lastError = oneLine(gpuErr) + " | CPU: " + oneLine(cpuErr);
                 close();
                 return false;
             }
         }
     }
 
+    private static String oneLine(Throwable t) {
+        if (t == null) return "?";
+        String m = t.getMessage();
+        String s = t.getClass().getSimpleName() + (m == null || m.isEmpty() ? "" : ": " + m);
+        return s.replace('\n', ' ').replace('\r', ' ').trim();
+    }
+
     private void open(String modelPath, File cacheDir, boolean gpu) {
         Backend main = gpu ? new Backend.GPU() : new Backend.CPU();
         Backend aux = new Backend.CPU();
-        EngineConfig cfg = new EngineConfig(modelPath, main, aux, aux, MAX_SEQ, 1,
-                cacheDir == null ? null : cacheDir.getAbsolutePath());
+        String cachePath = null;
+        if (cacheDir != null) {
+            // LiteRT-LM refuses to initialize when its cache dir is missing/unwritable.
+            if (!cacheDir.isDirectory()) cacheDir.mkdirs();
+            cachePath = cacheDir.getAbsolutePath();
+        }
+        EngineConfig cfg = new EngineConfig(modelPath, main, aux, aux, MAX_SEQ, 1, cachePath);
         Engine e = new Engine(cfg);
         e.initialize();
         engine = e;

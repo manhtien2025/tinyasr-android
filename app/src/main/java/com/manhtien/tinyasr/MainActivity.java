@@ -141,7 +141,12 @@ public class MainActivity extends Activity {
         store = app.store;
         tm = app.tm;
         tmListener = new TranslateManager.Listener() {
-            @Override public void onEngineChanged() { refreshTrUi(); autoQueueCurrent(); }
+            @Override public void onEngineChanged() {
+                refreshTrUi();
+                autoQueueCurrent();
+                if (TranslateManager.ST_ERROR.equals(tm.state()))
+                    status("Lỗi nạp model dịch — bấm chip Dịch để xem chi tiết.");
+            }
             @Override public void onDocChanged(TranscriptStore.Doc d) {
                 if (d == doc) { partialTrSeg = null; partialTr = null; render("", true); }
                 refreshTrUi();
@@ -1509,20 +1514,48 @@ public class MainActivity extends Activity {
     }
 
     private void showTrDialog() {
-        final String[] items = {
-                "Dịch tiếp các câu còn thiếu",
-                "Dịch lại các câu lỗi",
-                "Đổi file model…",
-                "Tắt dịch",
-                "Xoá model (giải phóng ~2.6 GB)"};
+        final boolean err = TranslateManager.ST_ERROR.equals(tm.state());
+        final String[] items = err
+                ? new String[]{"Xem lỗi & thử nạp lại", "Đổi file model…", "Tắt dịch",
+                        "Xoá model (giải phóng ~2.6 GB)"}
+                : new String[]{"Dịch tiếp các câu còn thiếu", "Dịch lại các câu lỗi", "Đổi file model…",
+                        "Tắt dịch", "Xoá model (giải phóng ~2.6 GB)"};
         new AlertDialog.Builder(this)
                 .setTitle("Dịch · " + chipStateText())
                 .setItems(items, (dg, which) -> {
-                    if (which == 0) resumeTranslation();
-                    else if (which == 1) retryFailed();
-                    else if (which == 2) pickModelFile();
-                    else if (which == 3) disableTranslation();
-                    else confirmDeleteModel();
+                    if (err) {
+                        if (which == 0) showEngineErrorDialog();
+                        else if (which == 1) pickModelFile();
+                        else if (which == 2) disableTranslation();
+                        else confirmDeleteModel();
+                    } else {
+                        if (which == 0) resumeTranslation();
+                        else if (which == 1) retryFailed();
+                        else if (which == 2) pickModelFile();
+                        else if (which == 3) disableTranslation();
+                        else confirmDeleteModel();
+                    }
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    /** Show the raw loader error (GPU + CPU attempts) with Retry / Copy. */
+    private void showEngineErrorDialog() {
+        String e0 = tm.lastError();
+        final String e = (e0 == null || e0.trim().isEmpty()) ? "(không có chi tiết)" : e0;
+        new AlertDialog.Builder(this)
+                .setTitle("Lỗi nạp model")
+                .setMessage(e)
+                .setPositiveButton("Thử lại", (dg, w) -> {
+                    tm.resetEngineError();
+                    refreshTrUi();
+                    status("Đang thử nạp lại model…");
+                })
+                .setNeutralButton("Chép lỗi", (dg, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("translate-error", e));
+                    Toast.makeText(this, "Đã chép chi tiết lỗi.", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("Đóng", null)
                 .show();
