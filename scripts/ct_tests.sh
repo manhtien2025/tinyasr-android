@@ -11,6 +11,14 @@ APP=/opt/build/tinyasr-android
 JAVA_DIR=$APP/app/src/main/java/com/manhtien/tinyasr
 rc=0
 
+echo "=== [0/3] TranscriptStore unit tests ==="
+rm -rf /tmp/tt/classes3 && mkdir -p /tmp/tt/classes3
+if javac -d /tmp/tt/classes3 "$JAVA_DIR/TranscriptStore.java" /tmp/TranscriptStoreTest.java; then
+  java -cp /tmp/tt/classes3 com.manhtien.tinyasr.TranscriptStoreTest || rc=1
+else
+  echo "STORE COMPILE FAILED"; rc=1
+fi
+
 echo "=== [1/3] Resampler unit tests ==="
 rm -rf /tmp/tt/classes2 && mkdir -p /tmp/tt/classes2
 if javac -d /tmp/tt/classes2 "$JAVA_DIR/Resampler.java" /tmp/ResamplerTest.java; then
@@ -23,19 +31,21 @@ echo "=== [2/3] JNI smoke test (host x86_64 JVM + real model) ==="
 rm -rf /tmp/tt/classes && mkdir -p /tmp/tt/classes /tmp/tt/hostlib
 # Native's static block calls System.loadLibrary("tinyasr_jni"): expose the host build under that name
 ln -sf /opt/build/out/libtinyasr_jni_host.so /tmp/tt/hostlib/libtinyasr_jni.so
+[ -f /tmp/tt/tinylid.bin ] || gzip -dc "$APP/app/src/main/assets/models/tinylid.bin.gz" > /tmp/tt/tinylid.bin 2>/dev/null
 if javac -d /tmp/tt/classes "$JAVA_DIR/Native.java" /tmp/Test.java; then
   cd /tmp/tt
   java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
     /opt/build/out/libtinyasr_jni_host.so /tmp/tt/en-ru-uk.tzf /tmp/tt/silero_vad.onnx \
-    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav 2>&1 \
-    | grep -E '^(version=|chunkMs=|progress=|FIN |elapsed_ms=|HOST_JNI_OK|Exception|Error)' \
+    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav /tmp/tt/tinylid.bin 2>&1 \
+    | grep -E '^(version=|chunkMs=|progress=|FIN |elapsed_ms=|lidLoad=|LID|HOST_JNI_OK|Exception|Error)' \
     | cut -c1-300
   # fail if HOST_JNI_OK missing
   cd /tmp/tt
-  java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
+  OUT=$(java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
     /opt/build/out/libtinyasr_jni_host.so /tmp/tt/en-ru-uk.tzf /tmp/tt/silero_vad.onnx \
-    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav 2>/dev/null | grep -q HOST_JNI_OK \
-    && echo "JNI_SMOKE_OK" || { echo "JNI_SMOKE_FAILED"; rc=1; }
+    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav /tmp/tt/tinylid.bin 2>/dev/null)
+  echo "$OUT" | grep -q HOST_JNI_OK && echo "JNI_SMOKE_OK" || { echo "JNI_SMOKE_FAILED"; rc=1; }
+  echo "$OUT" | grep -q "^LID=en" && echo "LID_EN_OK" || { echo "LID_EN_FAILED"; rc=1; }
 else
   echo "JNI TEST COMPILE FAILED"; rc=1
 fi
@@ -49,7 +59,7 @@ echo "=== [4/4] APK sanity checks ==="
 APK=$APP/app/build/outputs/apk/debug/app-debug.apk
 if [ -f "$APK" ]; then
   unzip -l "$APK" | grep -q "lib/arm64-v8a/libtinyasr_jni.so" && echo "PASS apk contains lib/arm64-v8a/libtinyasr_jni.so" || { echo "FAIL missing native lib in APK"; rc=1; }
-  for m in vi.tzf en-ru-uk.tzf silero_vad.onnx tinypar.tpar; do
+  for m in vi.tzf en-ru-uk.tzf silero_vad.onnx tinylid.bin tinypar.tpar; do
     unzip -l "$APK" | grep -q "assets/models/$m" && echo "PASS apk contains models/$m" || { echo "FAIL missing models/$m"; rc=1; }
   done
   # the static loader must actually be in the dex, otherwise the lib is never loaded on device

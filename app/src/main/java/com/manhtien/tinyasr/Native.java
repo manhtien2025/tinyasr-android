@@ -32,4 +32,10 @@ final class Native {
     static native float filePosition(long f);
     static native void fileFinish(long f);
     static native void fileFree(long f);
+
+    // Spoken language identification (tinylid)
+    static native long lidLoad(String lidPath, String vadPath, int threads);
+    static native void lidFree(long lid);
+    /** @return "vi|0.932" or null when no speech / no known candidate */
+    static native String lidDetect(long lid, float[] pcm, int n, String candidates);
 }

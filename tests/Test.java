@@ -50,6 +50,21 @@ public class Test {
         System.out.println("elapsed_ms=" + (System.currentTimeMillis() - t0));
         Native.sessionFree(s);
         Native.freeModel(m);
+
+        if (a.length > 5) {
+            long l = Native.lidLoad(a[5], a[2], 2);
+            System.out.println("lidLoad=" + (l != 0));
+            if (l != 0) {
+                String r = Native.lidDetect(l, pcm, n, "en,vi");
+                System.out.println("LID=" + r);
+                String r2 = Native.lidDetect(l, pcm, n, "vi,de");
+                System.out.println("LID2=" + r2);
+                long t1 = System.currentTimeMillis();
+                String r3 = Native.lidDetect(l, pcm, n, "en,vi");
+                System.out.println("LID_MS=" + (System.currentTimeMillis() - t1) + " r=" + r3);
+                Native.lidFree(l);
+            }
+        }
         System.out.println("HOST_JNI_OK");
     }
 }

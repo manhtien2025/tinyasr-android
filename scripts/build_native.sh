@@ -39,6 +39,14 @@ $TOOLCHAIN/bin/aarch64-linux-android26-clang -shared -fPIC -O2 \
   -o "$OUT/libtinyasr_jni.so" -lm -ldl -llog
 ls -la "$OUT/libtinyasr_jni.so"
 
+
+# 2b) Host x86_64 JNI shim for the JVM smoke test (curl) -> libtinyasr_jni_host.so
+cd "$SRC"
+gcc -shared -fPIC -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" -I include \
+  /opt/build/tinyasr-android/app/src/main/jni/tinyasr_jni.c \
+  target/release/libtinyasr.a -o "$OUT/libtinyasr_jni_host.so" -lpthread -lm -ldl
+ls -la "$OUT/libtinyasr_jni_host.so"
+
 # 3) Host x86_64 build + small C harness to sanity-check the C API with the real model
 cargo build --release --features c-api -j 2
 cat > /opt/build/host_test.c <<'EOF'

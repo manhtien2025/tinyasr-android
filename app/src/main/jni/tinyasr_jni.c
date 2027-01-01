@@ -11,6 +11,23 @@
 #include <time.h>
 
 #include "tinyasr.h"
+#include "tinylid.h"
+
+static uint8_t *read_all(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0) { fclose(f); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (buf == NULL) { fclose(f); return NULL; }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd != (size_t)sz) { free(buf); return NULL; }
+    *len = rd;
+    return buf;
+}
 
 static double mono_clock(void) {
     struct timespec ts;
@@ -208,4 +225,62 @@ JNIEXPORT void JNICALL Java_com_manhtien_tinyasr_Native_fileFinish(JNIEnv *env, 
 JNIEXPORT void JNICALL Java_com_manhtien_tinyasr_Native_fileFree(JNIEnv *env, jclass cls, jlong f) {
     (void)env; (void)cls;
     if (f != 0) tinyasr_file_free((tinyasr_file *)(intptr_t)f);
+}
+
+// ---------- tinylid (spoken language identification) ----------
+
+// (lidPath, vadPath, threads) -> handle (0 on failure)
+JNIEXPORT jlong JNICALL Java_com_manhtien_tinyasr_Native_lidLoad(JNIEnv *env, jclass cls,
+        jstring lidPath, jstring vadPath, jint threads) {
+    (void)cls;
+    const char *lp = jstr(env, lidPath);
+    const char *vp = jstr(env, vadPath);
+    size_t len = 0;
+    int big = pin_to_big_cores();
+    (void)big;
+    TinylidModel *m = NULL;
+    uint8_t *buf = lp ? read_all(lp, &len) : NULL;
+    if (buf != NULL) {
+        m = tinylid_load(buf, len);
+        free(buf);
+    }
+    if (m != NULL && vp != NULL) {
+        uint8_t *vbuf = read_all(vp, &len);
+        if (vbuf != NULL) {
+            if (tinylid_set_vad(m, vbuf, len) != 0) {
+                fprintf(stderr, "tinylid: set_vad failed\n");
+            }
+            free(vbuf);
+        }
+    }
+    if (m != NULL) tinylid_set_threads(m, (uint32_t)(threads > 0 ? threads : 1));
+    if (lp != NULL) release_jstr(env, lidPath, lp);
+    if (vp != NULL) release_jstr(env, vadPath, vp);
+    return (jlong)(intptr_t)m;
+}
+
+JNIEXPORT void JNICALL Java_com_manhtien_tinyasr_Native_lidFree(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls;
+    if (h != 0) tinylid_free((TinylidModel *)(intptr_t)h);
+}
+
+// (lid, pcm, n, candidates) -> "lang|p" string, or NULL when no speech / no candidate known
+JNIEXPORT jstring JNICALL Java_com_manhtien_tinyasr_Native_lidDetect(JNIEnv *env, jclass cls,
+        jlong h, jfloatArray pcm, jint n, jstring candidates) {
+    (void)cls;
+    if (h == 0 || pcm == NULL || n <= 0) return NULL;
+    jfloat *p = (*env)->GetFloatArrayElements(env, pcm, NULL);
+    if (p == NULL) return NULL;
+    const char *c = jstr(env, candidates);
+    char lang[32];
+    lang[0] = 0;
+    float prob = -1.0f;
+    int32_t r = tinylid_detect((const TinylidModel *)(intptr_t)h, (const float *)p, (size_t)n,
+                               c != NULL ? c : "vi,en", lang, sizeof lang, &prob);
+    if (c != NULL) release_jstr(env, candidates, c);
+    (*env)->ReleaseFloatArrayElements(env, pcm, p, JNI_ABORT);
+    if (r <= 0 || lang[0] == 0) return NULL;
+    char out[96];
+    snprintf(out, sizeof out, "%s|%.3f", lang, (double)prob);
+    return (*env)->NewStringUTF(env, out);
 }

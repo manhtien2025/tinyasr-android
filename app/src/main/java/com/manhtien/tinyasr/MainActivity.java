@@ -1,8 +1,12 @@
 package com.manhtien.tinyasr;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.database.Cursor;
+import android.graphics.Typeface;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaCodec;
@@ -11,12 +15,14 @@ import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Bundle;
-import android.graphics.Typeface;
+import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
@@ -30,57 +36,89 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.GZIPInputStream;
 
 /**
  * TinyASR on-device speech-to-text demo.
- * Everything (VAD, language model pack, recognition) runs on the phone: the app has no INTERNET permission.
- * Two modes: live microphone streaming (tinyasr_session) and whole-file transcription (tinyasr_file).
+ * Everything (VAD, language model pack, recognition, language ID) runs on the phone: no INTERNET permission.
+ * Modes: live microphone streaming (tinyasr_session) and whole-file transcription (tinyasr_file).
+ * Transcripts are persisted continuously (TranscriptStore) and can be exported as .txt or .srt.
  */
 public class MainActivity extends Activity {
 
     private static final int REQ_MIC = 1;
     private static final int REQ_FILE = 2;
+    private static final int REQ_TXT = 3;
+    private static final int REQ_SRT = 4;
 
     // languages offered in the UI: label, tinyasr lang code, model pack asset file
     private static final String[] LANG_LABELS = {"Tiếng Việt", "English"};
     private static final String[] LANG_CODES = {"vi", "en"};
     private static final String[] LANG_MODELS = {"vi.tzf", "en-ru-uk.tzf"};
 
+    // ---------- UI ----------
     private TextView statusView, outView;
-    private Button recBtn, fileBtn, langBtn;
+    private Button recBtn, fileBtn, langBtn, histBtn, saveTxtBtn, saveSrtBtn, clearBtn;
+    private Button pauseBtn, cancelBtn;
+    private ProgressBar progBar;
+    private LinearLayout jobPanel;
     private ScrollView scroller;
 
-    private int langIdx = 0;
-    private long model = 0;                      // guarded by modelLock; 0 = not loaded
-    private String loadedModel = null;
-    private volatile boolean engineReady = false;
-    private volatile boolean destroyed = false;  // set in onDestroy: workers free the model on exit
+    // ---------- engine state ----------
+    private final boolean[] langSel = {true, false};      // bilingual = two checked
+    private int[] selIdx = {0};                            // active selection
+    private final long[] models = new long[2];             // ASR model handle per language (0 = not loaded)
     private final Object modelLock = new Object();
+    private volatile boolean engineReady = false;
+    private volatile boolean destroyed = false;
+    private long lid = 0;                                  // tinylid handle (bilingual only)
+    private File vadFile, paraFile, lidFile;
 
+    // ---------- jobs ----------
+    private final Object workLock = new Object();
+    private volatile boolean busy = false;
+    private volatile boolean paused = false;
+    private volatile boolean cancelled = false;
     private volatile boolean recording = false;
-    private Thread recThread;
+    private int activeLang = 0;                            // recording: language of the running session
+    private int sessSegMark = 0, sessCharMark = 0;         // transcript marks at the start of the running live session
+    private volatile int pendingLang = -1;                 // recording: switch requested by tinylid at next boundary
 
+    // ---------- transcript state ----------
+    private TranscriptStore store;
+    private TranscriptStore.Doc doc;                       // current document (live or file job)
     private final Object txtLock = new Object();
     private final StringBuilder committed = new StringBuilder();
     private String partial = "";
-    private boolean hasText = false;
     private boolean pendingNewline = false;
+    private double liveBase = 0;                           // doc timeline offset of the running live session
+    private long livePushed = 0;                           // samples pushed in the current live session
+    private int sessionSessionLang = 0;
+    private final ExecutorService lidExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "tinyasr-lid");
+        t.setDaemon(true);
+        return t;
+    });
+    private volatile boolean lidBusy = false;
 
-    private final Object workLock = new Object(); // one heavy job (record / file) at a time
-    private volatile boolean busy = false;
+    private String exportBody = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(0xFF0B1026);
         getWindow().setNavigationBarColor(0xFF0A1826);
+
+        store = new TranscriptStore(new File(getFilesDir(), "transcripts"));
 
         final int MATCH = FrameLayout.LayoutParams.MATCH_PARENT;
         final int WRAP = FrameLayout.LayoutParams.WRAP_CONTENT;
@@ -119,6 +157,40 @@ public class MainActivity extends Activity {
         statusView.setPadding(GlassUi.dp(this, 14), GlassUi.dp(this, 9), GlassUi.dp(this, 14), GlassUi.dp(this, 9));
         col.addView(statusView, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        // ---- job panel (file transcription): progress + pause + cancel ----
+        jobPanel = new LinearLayout(this);
+        jobPanel.setOrientation(LinearLayout.VERTICAL);
+        jobPanel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        jlp.topMargin = GlassUi.dp(this, 8);
+        col.addView(jobPanel, jlp);
+
+        progBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progBar.setMax(1000);
+        progBar.setProgressTintList(ColorStateList.valueOf(0xFF7B61FF));
+        progBar.setProgressBackgroundTintList(ColorStateList.valueOf(0x33FFFFFF));
+        jobPanel.addView(progBar, new LinearLayout.LayoutParams(MATCH, GlassUi.dp(this, 10)));
+
+        LinearLayout jobRow = new LinearLayout(this);
+        jobRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams jrlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        jrlp.topMargin = GlassUi.dp(this, 6);
+        jobPanel.addView(jobRow, jrlp);
+
+        pauseBtn = new Button(this);
+        styleButton(pauseBtn, 13f);
+        pauseBtn.setText("⏸  Tạm dừng");
+        pauseBtn.setBackground(GlassUi.glassPill(this, false));
+        jobRow.addView(pauseBtn, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f));
+
+        cancelBtn = new Button(this);
+        styleButton(cancelBtn, 13f);
+        cancelBtn.setText("✕  Huỷ");
+        cancelBtn.setBackground(GlassUi.glassPill(this, false));
+        LinearLayout.LayoutParams clp2 = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f);
+        clp2.leftMargin = GlassUi.dp(this, 8);
+        jobRow.addView(cancelBtn, clp2);
+
         // ---- record pill ----
         recBtn = new Button(this);
         styleButton(recBtn, 17f);
@@ -143,7 +215,7 @@ public class MainActivity extends Activity {
 
         langBtn = new Button(this);
         styleButton(langBtn, 14f);
-        langBtn.setText("Ngôn ngữ · " + LANG_LABELS[langIdx]);
+        langBtn.setText(langButtonText());
         langBtn.setBackground(GlassUi.glassPill(this, false));
         LinearLayout.LayoutParams lpl = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 50), 1.3f);
         lpl.leftMargin = GlassUi.dp(this, 10);
@@ -173,29 +245,67 @@ public class MainActivity extends Activity {
         scroller.addView(outView);
         card.addView(scroller, new LinearLayout.LayoutParams(MATCH, MATCH));
 
-        // ---- clear pill ----
-        Button clearBtn = new Button(this);
-        styleButton(clearBtn, 13f);
-        clearBtn.setText("Xoá văn bản");
-        clearBtn.setBackground(GlassUi.glassPill(this, false));
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(GlassUi.dp(this, 136), GlassUi.dp(this, 42));
-        blp.gravity = Gravity.CENTER_HORIZONTAL;
-        blp.topMargin = GlassUi.dp(this, 12);
-        blp.bottomMargin = GlassUi.dp(this, 4);
-        col.addView(clearBtn, blp);
+        // ---- bottom action row: history / export txt / export srt / clear ----
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        r2lp.topMargin = GlassUi.dp(this, 12);
+        col.addView(row2, r2lp);
+
+        histBtn = smallPill("Lịch sử");
+        saveTxtBtn = smallPill("Xuất .txt");
+        saveSrtBtn = smallPill("Xuất .srt");
+        clearBtn = smallPill("Xoá");
+        row2.addView(histBtn, pillLp(0));
+        row2.addView(saveTxtBtn, pillLp(1));
+        row2.addView(saveSrtBtn, pillLp(2));
+        row2.addView(clearBtn, pillLp(3));
 
         setContentView(root);
 
         recBtn.setOnClickListener(v -> toggleRecord());
         fileBtn.setOnClickListener(v -> pickFile());
-        langBtn.setOnClickListener(v -> switchLanguage());
+        langBtn.setOnClickListener(v -> showLangDialog());
+        histBtn.setOnClickListener(v -> showHistory());
+        saveTxtBtn.setOnClickListener(v -> exportDoc(doc, false));
+        saveSrtBtn.setOnClickListener(v -> exportDoc(doc, true));
+        pauseBtn.setOnClickListener(v -> togglePause());
+        cancelBtn.setOnClickListener(v -> {
+            cancelled = true;
+            paused = false;
+            status("Đang huỷ…");
+        });
         clearBtn.setOnClickListener(v -> {
             if (busy) return;
-            synchronized (txtLock) { committed.setLength(0); partial = ""; hasText = false; pendingNewline = false; }
+            if (doc != null) store.save(doc);
+            store.flush();
+            doc = null;
+            synchronized (txtLock) {
+                committed.setLength(0);
+                partial = "";
+                pendingNewline = false;
+                liveBase = 0;
+                livePushed = 0;
+            }
             render("", true);
+            status("Đã xoá khung soạn. Task cũ vẫn ở Lịch sử.");
         });
 
         new Thread(this::initEngine, "tinyasr-init").start();
+    }
+
+    private Button smallPill(String label) {
+        Button b = new Button(this);
+        styleButton(b, 12.5f);
+        b.setText(label);
+        b.setBackground(GlassUi.glassPill(this, false));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams pillLp(int i) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), i == 0 ? 1.15f : 1f);
+        if (i > 0) lp.leftMargin = GlassUi.dp(this, 6);
+        return lp;
     }
 
     /** Flat, non-uppercase buttons with translucent padding (we supply the backgrounds). */
@@ -208,7 +318,7 @@ public class MainActivity extends Activity {
         b.setStateListAnimator(null);
         b.setMinHeight(0);
         b.setMinWidth(0);
-        b.setPadding(GlassUi.dp(this, 8), 0, GlassUi.dp(this, 8), 0);
+        b.setPadding(GlassUi.dp(this, 4), 0, GlassUi.dp(this, 4), 0);
         b.setIncludeFontPadding(false);
     }
 
@@ -227,52 +337,87 @@ public class MainActivity extends Activity {
 
     private void status(String s) { ui(() -> statusView.setText(s)); }
 
+    private String langButtonText() {
+        if (langSel[0] && langSel[1]) return "Ngôn ngữ · Song ngữ";
+        if (langSel[1]) return "Ngôn ngữ · English";
+        return "Ngôn ngữ · Tiếng Việt";
+    }
+
+    private String langsLabel() {
+        if (selIdx.length >= 2) return "Song ngữ Việt–Anh";
+        return LANG_LABELS[selIdx[0]];
+    }
+
     private void initEngine() {
         try {
             long t0 = System.currentTimeMillis();
-            ensureModelsFor(langIdx);
+            extractCommon();
+            ensureModel(0);
             engineReady = true;
             int ver = Native.version();
             ui(() -> {
                 recBtn.setEnabled(true);
                 fileBtn.setEnabled(true);
-                statusView.setText(String.format(Locale.US, "Sẵn sàng (tinyasr API v%d, %s). Model nạp trong %d.%ds.",
-                        ver, LANG_LABELS[langIdx], (System.currentTimeMillis() - t0) / 1000, (System.currentTimeMillis() - t0) % 1000 / 100));
+                statusView.setText(String.format(Locale.US, "Sẵn sàng (tinyasr API v%d · %s). Nạp model %d.%ds.",
+                        ver, LANG_LABELS[0], (System.currentTimeMillis() - t0) / 1000, (System.currentTimeMillis() - t0) % 1000 / 100));
             });
         } catch (Throwable t) {
             status("Lỗi khởi động: " + t);
         }
     }
 
-    /** Extract gzip assets to filesDir (once) and load the chosen language pack.
-     *  Loads the new pack FIRST and only then swaps and frees the old one, so a failed
-     *  switch leaves the previous (working) model in place instead of model == 0. */
-    private void ensureModelsFor(int idx) throws IOException {
-        File vad = ensureExtracted("silero_vad.onnx", "silero_vad.onnx");
-        File para = ensureExtracted("tinypar.tpar", "tinypar.tpar");
-        File asr = ensureExtracted(LANG_MODELS[idx], LANG_MODELS[idx]);
-        status("Đang nạp model " + LANG_LABELS[idx] + "…");
-        long fresh = Native.load(asr.getAbsolutePath(), vad.getAbsolutePath(), para.getAbsolutePath());
-        if (fresh == 0) throw new IOException("tinyasr_load_file thất bại: " + LANG_MODELS[idx]);
-        long old;
-        synchronized (modelLock) {
-            old = model;
-            model = fresh;
-            loadedModel = LANG_MODELS[idx];
-        }
-        if (old != 0) Native.freeModel(old);
+    private void extractCommon() throws IOException {
+        vadFile = ensureExtracted("silero_vad.onnx", "silero_vad.onnx");
+        paraFile = ensureExtracted("tinypar.tpar", "tinypar.tpar");
     }
 
-    /** Called from a worker's finally block: if the Activity is gone, free the model now that no job runs. */
+    /** Extract gzip assets to filesDir (once) and load one language pack into models[idx]. */
+    private void ensureModel(int idx) throws IOException {
+        synchronized (modelLock) {
+            if (models[idx] != 0) return;
+            extractCommon();
+            File asr = ensureExtracted(LANG_MODELS[idx], LANG_MODELS[idx]);
+            status("Đang nạp model " + LANG_LABELS[idx] + "…");
+            long m = Native.load(asr.getAbsolutePath(), vadFile.getAbsolutePath(), paraFile.getAbsolutePath());
+            if (m == 0) throw new IOException("tinyasr_load_file thất bại: " + LANG_MODELS[idx]);
+            models[idx] = m;
+        }
+    }
+
+    /** Load tinylid + silero VAD for bilingual auto-detection (models[idx] must stay alive meanwhile). */
+    private void ensureLid() throws IOException {
+        synchronized (modelLock) {
+            if (lid != 0) return;
+            extractCommon();
+            lidFile = ensureExtracted("tinylid.bin", "tinylid.bin");
+            status("Đang nạp bộ nhận diện ngôn ngữ…");
+            long l = Native.lidLoad(lidFile.getAbsolutePath(), vadFile.getAbsolutePath(), 2);
+            if (l == 0) throw new IOException("tinylid_load thất bại");
+            lid = l;
+        }
+    }
+
+    /** Get (or load) the model for language idx. Worker threads only. */
+    private long modelFor(int idx) throws IOException {
+        ensureModel(idx);
+        synchronized (modelLock) { return models[idx]; }
+    }
+
+    /** Called from a worker's finally block: if the Activity is gone, free everything now. */
     private void releaseModelIfDestroyed() {
         if (!destroyed) return;
         synchronized (modelLock) {
-            if (model != 0) { Native.freeModel(model); model = 0; loadedModel = null; }
+            for (int i = 0; i < models.length; i++) {
+                if (models[i] != 0) { Native.freeModel(models[i]); models[i] = 0; }
+            }
+            if (lid != 0) { Native.lidFree(lid); lid = 0; }
         }
     }
 
-    private long currentModel() {
-        synchronized (modelLock) { return model; }
+    private void freeLid() {
+        synchronized (modelLock) {
+            if (lid != 0) { Native.lidFree(lid); lid = 0; }
+        }
     }
 
     private File ensureExtracted(String assetName, String outName) throws IOException {
@@ -280,7 +425,13 @@ public class MainActivity extends Activity {
         if (out.exists() && out.length() > 1024) return out;
         status("Đang trích xuất " + outName + "…");
         File tmp = new File(getFilesDir(), outName + ".tmp");
-        try (InputStream raw = new BufferedInputStream(getAssets().open("models/" + assetName), 1 << 16)) {
+        String asset = "models/" + assetName;
+        try {
+            getAssets().open(asset).close(); // probe plain name
+        } catch (IOException missing) {
+            asset = asset + ".gz"; // assets may ship gzip-compressed
+        }
+        try (InputStream raw = new BufferedInputStream(getAssets().open(asset), 1 << 16)) {
             // aapt may have gunzipped the asset for us; sniff the magic and only unwrap when it is still gzip
             raw.mark(2);
             int b0 = raw.read(), b1 = raw.read();
@@ -296,24 +447,60 @@ public class MainActivity extends Activity {
         return out;
     }
 
-    private void switchLanguage() {
+    // ---------- language selection (single or bilingual) ----------
+
+    private void showLangDialog() {
+        if (busy) return;
+        final boolean[] checked = langSel.clone();
+        new AlertDialog.Builder(this)
+                .setTitle("Ngôn ngữ nhận dạng")
+                .setMultiChoiceItems(LANG_LABELS, checked, (d, which, isChecked) -> checked[which] = isChecked)
+                .setPositiveButton("Áp dụng", (d, w) -> applyLangs(checked))
+                .setNegativeButton("Huỷ", null)
+                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> { langSel[0] = true; langSel[1] = true; applyLangs(langSel.clone()); })
+                .show();
+    }
+
+    private void applyLangs(boolean[] checked) {
+        if (!checked[0] && !checked[1]) {
+            status("Phải chọn ít nhất một ngôn ngữ.");
+            return;
+        }
+        boolean same = checked[0] == langSel[0] && checked[1] == langSel[1];
+        langSel[0] = checked[0];
+        langSel[1] = checked[1];
+        ui(() -> langBtn.setText(langButtonText()));
+        if (same) return;
         if (!engineReady || busy) return;
         busy = true;
-        final int next = (langIdx + 1) % LANG_CODES.length;
-        status("Chuyển ngôn ngữ…");
+        final int[] want = selFromChecked();
+        status("Đang chuẩn bị ngôn ngữ…");
         new Thread(() -> {
             try {
-                ensureModelsFor(next);
-                langIdx = next;
-                ui(() -> { langBtn.setText("Ngôn ngữ · " + LANG_LABELS[next]); });
-                status("Sẵn sàng (" + LANG_LABELS[next] + ").");
+                for (int idx : want) ensureModel(idx);
+                if (want.length >= 2) ensureLid(); else freeLid();
+                synchronized (modelLock) {
+                    for (int i = 0; i < models.length; i++) {
+                        if (models[i] != 0 && (i != want[0] && (want.length < 2 || i != want[1]))) {
+                            Native.freeModel(models[i]);
+                            models[i] = 0;
+                        }
+                    }
+                }
+                selIdx = want;
+                status("Sẵn sàng · " + langsLabel() + ".");
             } catch (Throwable t) {
                 status("Lỗi đổi ngôn ngữ: " + t);
             } finally {
                 busy = false;
                 releaseModelIfDestroyed();
             }
-        }).start();
+        }, "tinyasr-lang").start();
+    }
+
+    private int[] selFromChecked() {
+        if (langSel[0] && langSel[1]) return new int[]{0, 1};
+        return langSel[1] ? new int[]{1} : new int[]{0};
     }
 
     // ---------- live recording ----------
@@ -324,6 +511,7 @@ public class MainActivity extends Activity {
             recording = false;
             return;
         }
+        if (busy) return;
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
@@ -345,26 +533,76 @@ public class MainActivity extends Activity {
         busy = true;
         recording = true;
         styleRec(true);
+        final int[] sel = selIdx.clone();
+        final boolean bilingual = sel.length >= 2;
         status("Đang ghi âm…");
-        final int myIdx = langIdx;
-        recThread = new Thread(() -> {
+
+        new Thread(() -> {
             long sess = 0;
             AudioRecord ar = null;
             try {
+                if (bilingual) ensureLid();
+                synchronized (txtLock) {
+                    if (doc == null || !"live".equals(doc.source)) {
+                        doc = store.create("live", "", langsLabel());
+                        committed.setLength(0);
+                        partial = "";
+                        pendingNewline = false;
+                        render("", true);
+                    }
+                    liveBase = doc.duration;
+                    livePushed = 0;
+                }
+                final int myLang = sel[0];
+                activeLang = myLang;
+                pendingLang = -1;
+                markSessionStart();
                 final int sr = 16000;
                 int min = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT);
-                int bufBytes = Math.max(min * 2, sr * 4); // >= 1 s of float mono
+                int bufBytes = Math.max(min * 2, sr * 4);
                 ar = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sr,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, bufBytes);
                 if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("AudioRecord init failed");
-                sess = Native.sessionNew(currentModel(), LANG_CODES[myIdx]);
+                sess = Native.sessionNew(modelFor(myLang), LANG_CODES[myLang]);
                 ar.startRecording();
                 float[] buf = new float[1600]; // 100 ms
+                float[] lidRing = bilingual ? new float[8 * sr] : null;
+                int lidFill = 0, lidLen = 0;
+                long lidNextAt = 16000 * 2; // first check after 2 s
                 while (recording) {
                     int n = ar.read(buf, 0, buf.length, AudioRecord.READ_BLOCKING);
                     if (n > 0) {
+                        livePushed += n;
                         byte[] ev = Native.sessionPush(sess, buf, n);
                         if (ev != null) onEvents(ev, true);
+                        if (bilingual) {
+                            // rolling 8 s window for tinylid
+                            for (int i = 0; i < n; i++) {
+                                lidRing[(lidFill + i) % lidRing.length] = buf[i];
+                            }
+                            lidFill = (lidFill + n) % lidRing.length;
+                            lidLen = Math.min(lidRing.length, lidLen + n);
+                            if (livePushed >= lidNextAt && lidLen >= sr && !lidBusy && lid != 0) {
+                                lidNextAt = livePushed + 16000 * 2;
+                                scheduleLid(snapshotRing(lidRing, lidFill, lidLen), sel, activeLang);
+                            }
+                            // language switch requested by tinylid → restart the session at this utterance boundary
+                            int want = pendingLang;
+                            if (want >= 0 && want != activeLang && sess != 0) {
+                                pendingLang = -1;
+                                byte[] tail = Native.sessionFinish(sess);
+                                if (tail != null) onEvents(tail, false);
+                                Native.sessionFree(sess);
+                                synchronized (txtLock) {
+                                    liveBase = liveBase + livePushed / 16000.0;
+                                    livePushed = 0;
+                                }
+                                activeLang = want;
+                                markSessionStart();
+                                sess = Native.sessionNew(modelFor(want), LANG_CODES[want]);
+                                status("Đã tự chuyển ngôn ngữ → " + LANG_LABELS[want] + " (" + LANG_CODES[want] + ")");
+                            }
+                        }
                     }
                 }
                 byte[] ev = Native.sessionFinish(sess);
@@ -376,12 +614,54 @@ public class MainActivity extends Activity {
                 if (ar != null) { try { ar.stop(); } catch (Exception ignored) {} ar.release(); }
                 recording = false;
                 busy = false;
+                synchronized (txtLock) {
+                    if (doc != null && "live".equals(doc.source)) {
+                        doc.duration = Math.max(doc.duration, liveBase + livePushed / 16000.0);
+                    }
+                }
+                if (doc != null) store.save(doc);
                 ui(() -> styleRec(false));
-                status("Đã dừng. Bấm ● Ghi âm để tiếp tục (văn bản nối tiếp).");
+                status("Đã dừng. Bấm ● Ghi âm để tiếp tục (văn bản nối tiếp). Lưu ở Lịch sử / Xuất.");
                 releaseModelIfDestroyed();
             }
-        }, "tinyasr-record");
-        recThread.start();
+        }, "tinyasr-record").start();
+    }
+
+    // ---------- live language ID ----------
+
+    private static float[] snapshotRing(float[] ring, int fill, int len) {
+        float[] out = new float[len];
+        int start = (fill - len + ring.length) % ring.length;
+        for (int i = 0; i < len; i++) out[i] = ring[(start + i) % ring.length];
+        return out;
+    }
+
+    private void scheduleLid(final float[] pcm, final int[] sel, final int active) {
+        if (lidBusy) return;
+        lidBusy = true;
+        final long h = lid;
+        final String cands = LANG_CODES[sel[0]] + "," + LANG_CODES[sel[1]];
+        lidExec.submit(() -> {
+            try {
+                if (h == 0 || cancelled || destroyed) return;
+                String r = Native.lidDetect(h, pcm, pcm.length, cands);
+                if (r == null) return;
+                String[] parts = r.split("\\|");
+                String code = parts[0];
+                float p = parts.length > 1 ? Float.parseFloat(parts[1]) : 0f;
+                if (p < 0.60f) return;
+                int idx = -1;
+                for (int i = 0; i < sel.length; i++) {
+                    if (LANG_CODES[sel[i]].equalsIgnoreCase(code)) idx = sel[i];
+                }
+                if (idx < 0) return;
+                status(String.format(Locale.US, "Ghi âm… nhận diện: %s (%.0f%%)", LANG_LABELS[idx], p * 100));
+                pendingLang = (idx != active) ? idx : -1;
+            } catch (Throwable ignored) {
+            } finally {
+                lidBusy = false;
+            }
+        });
     }
 
     // ---------- file transcription ----------
@@ -398,35 +678,169 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+        if (resultCode != RESULT_OK) return;
+        if (requestCode == REQ_FILE && data != null && data.getData() != null) {
             transcribeUri(data.getData());
+        } else if ((requestCode == REQ_TXT || requestCode == REQ_SRT) && data != null && data.getData() != null) {
+            writeExport(data.getData());
+        }
+    }
+
+    private String displayName(Uri uri) {
+        String name = "";
+        try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int ci = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (ci >= 0) name = c.getString(ci);
+            }
+        } catch (Exception ignored) {}
+        if (name == null || name.isEmpty()) name = "file";
+        return name;
+    }
+
+    private void togglePause() {
+        if (!busy) return;
+        paused = !paused;
+        pauseBtn.setText(paused ? "▶  Tiếp tục" : "⏸  Tạm dừng");
+        status(paused ? "Đã tạm dừng. Bấm ▶ Tiếp tục để chạy tiếp." : "Đang xử lý file…");
+    }
+
+    private void showJob(boolean show, int permille) {
+        ui(() -> {
+            jobPanel.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (show) {
+                progBar.setProgress(Math.max(0, Math.min(1000, permille)));
+                pauseBtn.setText("⏸  Tạm dừng");
+                pauseBtn.setEnabled(true);
+                cancelBtn.setEnabled(true);
+            }
+        });
+    }
+
+    private void postProgress(int permille) {
+        int p = Math.max(0, Math.min(1000, permille));
+        ui(() -> progBar.setProgress(p));
+    }
+
+    private static final class Cancelled extends RuntimeException {}
+
+    /** Pause/cancel gate; called in every heavy loop iteration. */
+    private void checkpoint() {
+        if (cancelled) throw new Cancelled();
+        if (paused) {
+            status("Đã tạm dừng…");
+            while (paused && !cancelled) {
+                try { Thread.sleep(120); } catch (InterruptedException ignored) {}
+            }
+            if (cancelled) throw new Cancelled();
+            status("Đang xử lý file…");
         }
     }
 
     private void transcribeUri(Uri uri) {
         if (busy) return;
         busy = true;
-        final int myIdx = langIdx;
+        cancelled = false;
+        paused = false;
+        final int[] sel = selIdx.clone();
+        final String srcName = displayName(uri);
+        synchronized (txtLock) {
+            doc = store.create("file", srcName, langsLabel());
+            committed.setLength(0);
+            partial = "";
+            pendingNewline = false;
+            render("", true);
+        }
         status("Đang đọc file…");
+        showJob(true, 0);
         new Thread(() -> {
+            File raw = new File(getCacheDir(), "dec-" + doc.id + ".f32");
             long fh = 0;
-            MediaExtractor ex = new MediaExtractor();
-            String err = null;
+            boolean wasCancelled = false;
             try {
-                ex.setDataSource(this, uri, null);
-                int track = -1;
-                MediaFormat fmt = null;
-                for (int t = 0; t < ex.getTrackCount(); t++) {
-                    MediaFormat f = ex.getTrackFormat(t);
-                    String mime = f.getString(MediaFormat.KEY_MIME);
-                    if (mime != null && mime.startsWith("audio/")) { track = t; fmt = f; break; }
+                if (sel.length >= 2) ensureLid();
+                decodeToRaw(uri, raw, sel);
+                long total = raw.length() / 4;
+                if (total <= 0) throw new IOException("Không giải mã được audio.");
+                double totalSec = total / 16000.0;
+                try (RandomAccessFile raf = new RandomAccessFile(raw, "r")) {
+                    long start = 0;
+                    while (start < total) {
+                        checkpoint();
+                        long end = chooseCut(raf, start, total);
+                        float[] pcm = readFloats(raf, start, end);
+                        int li = sel.length >= 2 ? pickLang(pcm, sel) : sel[0];
+                        fh = Native.fileNew(modelFor(li), LANG_CODES[li]);
+                        final long handle = fh;
+                        final double base = start / 16000.0;
+                        final int pStart = (int) Math.round(150 + 850.0 * start / total);
+                        final int pEnd = (int) Math.round(150 + 850.0 * end / total);
+                        feedFile(handle, pcm, base, totalSec, pStart, pEnd);
+                        Native.fileFinish(handle);
+                        drainFile(handle, base);
+                        Native.fileFree(fh);
+                        fh = 0;
+                        start = end;
+                        postProgress((int) Math.round(150 + 850.0 * start / total));
+                    }
                 }
-                if (track < 0) throw new IOException("Không có track âm thanh trong file.");
-                ex.selectTrack(track);
-                String mime = fmt.getString(MediaFormat.KEY_MIME);
-                fh = Native.fileNew(currentModel(), LANG_CODES[myIdx]);
+                synchronized (txtLock) { if (doc != null) doc.duration = totalSec; }
+                if (doc != null) store.save(doc);
+                status(String.format(Locale.US, "Xong file (%.1fs, %s). Lưu ở Lịch sử / Xuất.",
+                        totalSec, sel.length >= 2 ? langsLabel() : LANG_LABELS[sel[0]]));
+            } catch (Cancelled c) {
+                wasCancelled = true;
+            } catch (Throwable t) {
+                status("Lỗi file: " + t);
+            } finally {
+                if (fh != 0) Native.fileFree(fh);
+                raw.delete();
+                if (doc != null) store.save(doc);
+                busy = false;
+                paused = false;
+                showJob(false, 0);
+                if (wasCancelled) {
+                    status("Đã huỷ tác vụ. Phần văn bản đã xong được giữ lại trong Lịch sử.");
+                }
+                releaseModelIfDestroyed();
+            }
+        }, "tinyasr-file").start();
+    }
 
-                final long handle = fh;
+    /** tinylid picks the language for one window among the selected ones; fallback = first selected. */
+    private int pickLang(float[] pcm, int[] sel) {
+        long h = lid;
+        if (h == 0) return sel[0];
+        String r = Native.lidDetect(h, pcm, pcm.length, LANG_CODES[sel[0]] + "," + LANG_CODES[sel[1]]);
+        if (r == null) return sel[0];
+        String[] parts = r.split("\\|");
+        float p = parts.length > 1 ? Float.parseFloat(parts[1]) : 0f;
+        if (p < 0.5f) return sel[0];
+        for (int idx : sel) if (LANG_CODES[idx].equalsIgnoreCase(parts[0])) return idx;
+        return sel[0];
+    }
+
+    /**
+     * Decode the picked file into a raw little-endian float32 16 kHz mono temp file.
+     * Progress: 0..150 permille (extractor sample time over the container duration when known).
+     */
+    private void decodeToRaw(Uri uri, File outFile, int[] sel) throws IOException {
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(this, uri, null);
+            int track = -1;
+            MediaFormat fmt = null;
+            for (int t = 0; t < ex.getTrackCount(); t++) {
+                MediaFormat f = ex.getTrackFormat(t);
+                String mime = f.getString(MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) { track = t; fmt = f; break; }
+            }
+            if (track < 0) throw new IOException("Không có track âm thanh trong file.");
+            ex.selectTrack(track);
+            long durUs = fmt.containsKey(MediaFormat.KEY_DURATION) ? fmt.getLong(MediaFormat.KEY_DURATION) : -1;
+            String mime = fmt.getString(MediaFormat.KEY_MIME);
+
+            try (OutputStream os = new FileOutputStream(outFile)) {
                 if ("audio/raw".equals(mime)) {
                     int rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                     int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
@@ -434,33 +848,26 @@ public class MainActivity extends Activity {
                     Resampler rs = new Resampler(rate, ch);
                     ByteBuffer bb = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
                     while (true) {
+                        checkpoint();
                         bb.clear();
                         int sz = ex.readSampleData(bb, 0);
                         if (sz <= 0) break;
                         bb.position(0).limit(sz);
                         float[] pcm = enc == 4 ? rs.processFloat(bb, sz / 4) : rs.processPcm16(bb, sz / 2);
-                        feedFile(handle, pcm);
+                        writeFloats(os, pcm);
+                        if (durUs > 0 && ex.getSampleTime() > 0) postProgress((int) Math.min(150, 150 * ex.getSampleTime() / durUs));
                         ex.advance();
                     }
                 } else {
-                    decodeWithCodec(ex, fmt, mime, handle);
+                    decodeCodecToRaw(ex, fmt, mime, os, durUs);
                 }
-                Native.fileFinish(handle);
-                drainFile(handle);
-                status("Xong file.");
-            } catch (Throwable t) {
-                err = String.valueOf(t);
-            } finally {
-                if (fh != 0) Native.fileFree(fh);
-                ex.release();
-                busy = false;
-                if (err != null) status("Lỗi file: " + err);
-                releaseModelIfDestroyed();
             }
-        }, "tinyasr-file").start();
+        } finally {
+            ex.release();
+        }
     }
 
-    private void decodeWithCodec(MediaExtractor ex, MediaFormat fmt, String mime, long handle) throws IOException {
+    private void decodeCodecToRaw(MediaExtractor ex, MediaFormat fmt, String mime, OutputStream os, long durUs) throws IOException {
         MediaCodec dec = null;
         MediaFormat outFmt = fmt;
         Resampler rs = new Resampler(fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
@@ -472,6 +879,7 @@ public class MainActivity extends Activity {
             dec.configure(fmt, null, null, 0);
             dec.start();
             while (!sawOutputEos) {
+                checkpoint();
                 if (!sawInputEos) {
                     int inIdx = dec.dequeueInputBuffer(10000);
                     if (inIdx >= 0) {
@@ -481,6 +889,7 @@ public class MainActivity extends Activity {
                             dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             sawInputEos = true;
                         } else {
+                            if (durUs > 0) postProgress((int) Math.min(150, 150 * ex.getSampleTime() / durUs));
                             dec.queueInputBuffer(inIdx, 0, sz, ex.getSampleTime(), 0);
                             ex.advance();
                         }
@@ -500,12 +909,12 @@ public class MainActivity extends Activity {
                         int enc = outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
                                 ? outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) : 2;
                         float[] pcm = enc == 4 ? rs.processFloat(ob, info.size / 4) : rs.processPcm16(ob, info.size / 2);
-                        feedFile(handle, pcm);
+                        writeFloats(os, pcm);
                     }
                     dec.releaseOutputBuffer(outIdx, false);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) sawOutputEos = true;
                 } else {
-                    if (++idle > 400 && sawInputEos) break; // ~4 s with no output: bail out
+                    if (++idle > 400 && sawInputEos) break;
                 }
             }
         } finally {
@@ -516,12 +925,51 @@ public class MainActivity extends Activity {
         }
     }
 
-    private long lastStatusAt = 0;
+    private static void writeFloats(OutputStream os, float[] pcm) throws IOException {
+        if (pcm == null || pcm.length == 0) return;
+        ByteBuffer bb = ByteBuffer.allocate(pcm.length * 4).order(ByteOrder.LITTLE_ENDIAN);
+        bb.asFloatBuffer().put(pcm);
+        os.write(bb.array());
+    }
 
-    private void feedFile(long handle, float[] pcm) {
+    private static float[] readFloats(RandomAccessFile raf, long startSample, long endSample) throws IOException {
+        int n = (int) (endSample - startSample);
+        byte[] b = new byte[n * 4];
+        raf.seek(startSample * 4);
+        raf.readFully(b);
+        float[] out = new float[n];
+        ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(out);
+        return out;
+    }
+
+    /** Choose a window end near +25 s, snapped to the quietest 100 ms frame in ±2 s (avoids cutting words). */
+    private static long chooseCut(RandomAccessFile raf, long start, long total) throws IOException {
+        final long target = start + 25L * 16000L;
+        if (total - target < 5L * 16000L) return total;
+        long lo = Math.max(start + 5L * 16000L, target - 2L * 16000L);
+        long hi = Math.min(total, target + 2L * 16000L);
+        long best = target, bestRms = Long.MAX_VALUE;
+        byte[] b = new byte[1600 * 4]; // 100 ms
+        raf.seek(lo * 4);
+        int bytesRead = raf.read(b);
+        for (long pos = lo; pos + 1600 <= hi && bytesRead > 0; pos += 1600) {
+            ByteBuffer bb = ByteBuffer.wrap(b, 0, 1600 * 4).order(ByteOrder.LITTLE_ENDIAN);
+            double sum = 0;
+            for (int i = 0; i < 1600; i++) { float v = bb.getFloat(); sum += v * v; }
+            long rms = (long) (sum * 1e6 / 1600);
+            if (rms < bestRms) { bestRms = rms; best = pos; }
+            int r = raf.read(b);
+            if (r < 1600 * 4) break;
+        }
+        return best;
+    }
+
+    private void feedFile(long handle, float[] pcm, double baseSec, double totalSec, int pStart, int pEnd) {
         if (pcm == null || pcm.length == 0) return;
         int off = 0;
+        long lastTick = 0;
         while (off < pcm.length) {
+            checkpoint();
             int n = Math.min(4096, pcm.length - off);
             float[] chunk = pcm;
             if (off != 0 || n != pcm.length) {
@@ -529,19 +977,19 @@ public class MainActivity extends Activity {
                 System.arraycopy(pcm, off, chunk, 0, n);
             }
             Native.filePush(handle, chunk, n);
-            drainFile(handle);
+            drainFile(handle, baseSec);
             off += n;
             long now = System.currentTimeMillis();
-            if (now - lastStatusAt >= 100) { // ~10 Hz is plenty for a progress label
-                lastStatusAt = now;
-                float prog = Native.fileProgress(handle);
-                float pos = Native.filePosition(handle);
-                status(String.format(Locale.US, "Đang xử lý file… %d%% · %.1fs", Math.round(prog * 100), pos));
+            if (now - lastTick >= 150) {
+                lastTick = now;
+                double pos = baseSec + Native.filePosition(handle);
+                int p = totalSec > 0 ? (int) Math.round(150 + 850.0 * pos / totalSec) : pStart;
+                postProgress(Math.max(pStart, Math.min(pEnd, p)));
             }
         }
     }
 
-    private void drainFile(long handle) {
+    private void drainFile(long handle, double baseSec) {
         while (true) {
             byte[] ev = Native.fileNext(handle);
             if (ev == null) break;
@@ -551,7 +999,10 @@ public class MainActivity extends Activity {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.getJSONObject(i);
                     String text = o.optString("text", "");
-                    if (!text.isEmpty()) appendPiece(text);
+                    if (!text.isEmpty()) {
+                        double st = o.optDouble("start", -1), en = o.optDouble("end", -1);
+                        appendPiece(text, baseSec + Math.max(0, st), baseSec + Math.max(0, en));
+                    }
                 }
             } catch (Exception ignored) {}
         }
@@ -561,20 +1012,21 @@ public class MainActivity extends Activity {
 
     private void onEvents(byte[] ev, boolean live) {
         String s = new String(ev, StandardCharsets.UTF_8);
+        double base;
+        synchronized (txtLock) { base = liveBase; }
         try {
             JSONArray arr = new JSONArray(s);
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
                 String type = o.optString("type");
                 if ("commit".equals(type)) {
-                    commitWords(o.optJSONArray("words"), false);
+                    commitWords(o.optJSONArray("words"), false, base);
                 } else if ("replace".equals(type)) {
-                    commitWords(o.optJSONArray("words"), true);
+                    commitWords(o.optJSONArray("words"), true, base);
                 } else if ("partial".equals(type)) {
                     String p = wordsToText(o.optJSONArray("open")) + " " + wordsToText(o.optJSONArray("tail"));
                     synchronized (txtLock) { partial = p.trim(); }
                 } else if ("eou".equals(type)) {
-                    // end of utterance: break the line after this utterance's words are committed
                     if (o.optDouble("p", 0) > 0.5) synchronized (txtLock) { pendingNewline = true; }
                 }
             }
@@ -599,18 +1051,54 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private void commitWords(JSONArray words, boolean replaceAll) {
+    private static double[] wordsSpan(JSONArray words) {
+        double s = -1, e = -1;
+        if (words != null) {
+            for (int i = 0; i < words.length(); i++) {
+                Object w = words.opt(i);
+                if (w instanceof JSONObject) {
+                    JSONObject o = (JSONObject) w;
+                    if (o.has("start")) { double v = o.optDouble("start", -1); if (v >= 0) { if (s < 0) s = v; e = Math.max(e, v); } }
+                    if (o.has("end")) { double v = o.optDouble("end", -1); if (v >= 0) e = v; }
+                }
+            }
+        }
+        return new double[]{s, e};
+    }
+
+    /** Remember where the running live session begins in the transcript (for "replace" events). */
+    private void markSessionStart() {
+        synchronized (txtLock) {
+            sessSegMark = doc != null ? doc.segs.size() : 0;
+            sessCharMark = committed.length();
+        }
+    }
+
+    private void commitWords(JSONArray words, boolean replaceAll, double base) {
         String t = wordsToText(words);
+        double[] span = wordsSpan(words);
         if (t.isEmpty() && !replaceAll) return;
         synchronized (txtLock) {
-            if (replaceAll) committed.setLength(0);
+            if (replaceAll) {
+                // tinyasr's replace covers only the running session, never earlier sessions in this doc
+                if (sessCharMark <= committed.length()) committed.setLength(sessCharMark);
+                if (doc != null) {
+                    int cut = Math.min(sessSegMark, doc.segs.size());
+                    while (doc.segs.size() > cut) doc.segs.remove(doc.segs.size() - 1);
+                }
+                pendingNewline = false;
+            }
+            boolean nl = false;
             if (t.startsWith("\n") || t.equals("\n")) {
                 if (committed.length() > 0 && committed.charAt(committed.length() - 1) != '\n') committed.append('\n');
+                if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
                 t = t.substring(1).trim();
+                nl = true;
             }
             if (!t.isEmpty()) {
                 if (pendingNewline && committed.length() > 0) {
                     committed.append('\n');
+                    if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
                 }
                 pendingNewline = false;
                 if (committed.length() > 0) {
@@ -618,43 +1106,62 @@ public class MainActivity extends Activity {
                     if (last != '\n' && last != ' ') committed.append(' ');
                 }
                 committed.append(t);
+                if (doc != null) {
+                    double s = span[0] >= 0 ? base + span[0] : 0;
+                    double e = span[1] >= 0 ? base + span[1] : 0;
+                    doc.segs.add(new TranscriptStore.Seg(t, s, e));
+                    doc.duration = Math.max(doc.duration, base + Math.max(livePushed / 16000.0, e - base));
+                }
             }
             partial = "";
-            hasText = committed.length() > 0;
+            renderLocked();
         }
-        render("", false);
+        if (doc != null) store.save(doc);
     }
 
-    private void appendPiece(String text) {
+    private void appendPiece(String text, double s, double e) {
         if (text == null || text.isEmpty()) return;
+        boolean changed = false;
         synchronized (txtLock) {
             if (text.equals("\n")) {
                 if (committed.length() > 0 && committed.charAt(committed.length() - 1) != '\n') committed.append('\n');
-                hasText = true;
+                if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
+                changed = true;
             } else {
                 if (committed.length() > 0) {
                     char last = committed.charAt(committed.length() - 1);
                     if (last != '\n' && last != ' ') committed.append(' ');
                 }
                 committed.append(text.trim());
-                hasText = true;
+                if (doc != null) doc.segs.add(new TranscriptStore.Seg(text.trim(), s, e));
+                changed = true;
             }
+            renderLocked();
         }
-        render("", false);
+        if (changed && doc != null) store.save(doc);
     }
+
+    private void renderLocked() { /* display is pushed by render() below */ }
 
     private void render(String cursor, boolean force) {
         String display;
-        synchronized (txtLock) {
-            StringBuilder sb = new StringBuilder(committed);
-            if (!partial.isEmpty()) {
-                if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append(' ');
-                sb.append(partial);
-            }
-            if (cursor != null && cursor.length() > 0 && (sb.length() > 0 || recording)) sb.append(cursor);
-            display = sb.toString();
-            if (display.isEmpty()) display = "Văn bản sẽ hiện ở đây.";
+        synchronized (txtLock) { display = buildDisplay(cursor); }
+        pushDisplay(display);
+    }
+
+    private String buildDisplay(String cursor) {
+        StringBuilder sb = new StringBuilder(committed);
+        if (!partial.isEmpty()) {
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append(' ');
+            sb.append(partial);
         }
+        if (cursor != null && cursor.length() > 0 && (sb.length() > 0 || recording)) sb.append(cursor);
+        String display = sb.toString();
+        if (display.isEmpty()) display = "Văn bản sẽ hiện ở đây.";
+        return display;
+    }
+
+    private void pushDisplay(final String display) {
         final String show = cleanSpaces(display);
         ui(() -> {
             if (outView != null) {
@@ -665,8 +1172,134 @@ public class MainActivity extends Activity {
     }
 
     private static String cleanSpaces(String s) {
-        // collapse "word ," → "word," etc. (tinyasr emits punctuation attached to words already; this is a safety net)
         return s.replaceAll(" ([,.!?;:…])", "$1").replaceAll(" {2,}", " ");
+    }
+
+    // ---------- export ----------
+
+    private void exportDoc(TranscriptStore.Doc d, boolean srt) {
+        if (d == null) {
+            status("Chưa có văn bản để xuất.");
+            return;
+        }
+        final String body;
+        synchronized (d) {
+            body = srt ? TranscriptStore.toSrt(d) : TranscriptStore.textOf(d.segs);
+        }
+        if (body.trim().isEmpty()) {
+            status("Chưa có văn bản để xuất.");
+            return;
+        }
+        exportBody = body;
+        String base = d.title == null ? "transcript" : d.title;
+        base = base.replaceAll("[^\\p{L}\\p{N}_-]+", "_");
+        if (base.length() > 40) base = base.substring(0, 40);
+        if (base.isEmpty()) base = "transcript";
+        Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("text/plain");
+        i.putExtra(Intent.EXTRA_TITLE, base + (srt ? ".srt" : ".txt"));
+        startActivityForResult(i, srt ? REQ_SRT : REQ_TXT);
+    }
+
+    private void writeExport(Uri uri) {
+        final String body = exportBody;
+        if (body == null) return;
+        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+            if (os == null) throw new IOException("openOutputStream returned null");
+            os.write(body.getBytes(StandardCharsets.UTF_8));
+            os.flush();
+            status("Đã lưu file xuất.");
+        } catch (Throwable t) {
+            status("Lỗi lưu file: " + t);
+        }
+    }
+
+    // ---------- history ----------
+
+    private void showHistory() {
+        if (busy) return;
+        if (doc != null && !doc.segs.isEmpty()) store.save(doc);
+        store.flush();
+        final List<TranscriptStore.Doc> docs = store.list();
+        if (docs.isEmpty()) {
+            status("Chưa có task nào trong lịch sử.");
+            return;
+        }
+        String[] labels = new String[docs.size()];
+        for (int i = 0; i < docs.size(); i++) {
+            TranscriptStore.Doc d = docs.get(i);
+            String kind = "file".equals(d.source) ? "File" : "Ghi âm";
+            String prev = TranscriptStore.previewOf(d, 34);
+            labels[i] = d.title + " · " + (d.langs.isEmpty() ? "?" : d.langs) + " · " + kind
+                    + " · " + TranscriptStore.fmtClock(d.duration) + "\n" + (prev.isEmpty() ? "(trống)" : prev);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Task cũ (" + docs.size() + ")")
+                .setItems(labels, (dlg, which) -> showDocDialog(docs.get(which)))
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void showDocDialog(final TranscriptStore.Doc d) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = GlassUi.dp(this, 16);
+        box.setPadding(pad, GlassUi.dp(this, 8), pad, pad);
+
+        TextView head = new TextView(this);
+        head.setText(d.title + "\n" + d.langs + " · " + TranscriptStore.fmtClock(d.duration)
+                + (d.segs.isEmpty() ? "" : " · " + d.segs.size() + " đoạn"));
+        head.setTextSize(15f);
+        head.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        box.addView(head);
+
+        ScrollView sv = new ScrollView(this);
+        TextView body = new TextView(this);
+        body.setText(TranscriptStore.textOf(d.segs));
+        body.setTextSize(14f);
+        body.setTextIsSelectable(true);
+        body.setPadding(0, GlassUi.dp(this, 8), 0, GlassUi.dp(this, 8));
+        sv.addView(body);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, GlassUi.dp(this, 240));
+        box.addView(sv, slp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button et = smallPill("Xuất .txt");
+        Button es = smallPill("Xuất .srt");
+        Button del = smallPill("Xoá");
+        row.addView(et, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f));
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f);
+        l2.leftMargin = GlassUi.dp(this, 6);
+        row.addView(es, l2);
+        LinearLayout.LayoutParams l3 = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 0.8f);
+        l3.leftMargin = GlassUi.dp(this, 6);
+        row.addView(del, l3);
+        box.addView(row);
+
+        final AlertDialog dlg = new AlertDialog.Builder(this).setView(box)
+                .setNegativeButton("Đóng", null).create();
+        et.setOnClickListener(v -> { dlg.dismiss(); exportDoc(d, false); });
+        es.setOnClickListener(v -> { dlg.dismiss(); exportDoc(d, true); });
+        del.setOnClickListener(v -> {
+            store.flush();
+            store.delete(d.id);
+            if (doc == d) {
+                doc = null;
+                synchronized (txtLock) { committed.setLength(0); partial = ""; }
+                render("", true);
+            }
+            dlg.dismiss();
+            status("Đã xoá task: " + d.title);
+        });
+        dlg.getWindow();
+        dlg.show();
+        // dim background / limit height on small screens
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
     }
 
     @Override
@@ -674,7 +1307,13 @@ public class MainActivity extends Activity {
         super.onDestroy();
         destroyed = true;
         recording = false;
-        // If a record/file/language worker is still running it holds the model; that worker frees it
+        cancelled = true;
+        paused = false;
+        if (doc != null) store.save(doc);
+        store.flush();
+        store.shutdown();
+        lidExec.shutdownNow();
+        // If a record/file/language worker is still running it holds the models; that worker frees them
         // from its own finally block (releaseModelIfDestroyed) once it has released its handles.
         if (!busy) releaseModelIfDestroyed();
     }
