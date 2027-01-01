@@ -1,0 +1,11 @@
+build/
+.gradle/
+local.properties
+app/src/main/assets/models/*.tzf
+app/src/main/assets/models/*.onnx
+app/src/main/assets/models/*.tpar
+app/src/main/assets/models/*.gz
+app/src/main/jniLibs/
+*.iml
+.idea/
+*.apk
