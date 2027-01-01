@@ -11,9 +11,11 @@ import android.media.MediaFormat;
 import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Bundle;
+import android.graphics.Typeface;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -74,61 +76,110 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(0xFF0B1026);
+        getWindow().setNavigationBarColor(0xFF0A1826);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = Math.round(14 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
+        final int MATCH = FrameLayout.LayoutParams.MATCH_PARENT;
+        final int WRAP = FrameLayout.LayoutParams.WRAP_CONTENT;
 
+        FrameLayout root = new FrameLayout(this);
+        root.setBackground(GlassUi.backdrop());
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        int padH = GlassUi.dp(this, 18);
+        col.setPadding(padH, GlassUi.dp(this, 12), padH, GlassUi.dp(this, 10));
+        root.addView(col, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        // ---- header ----
         TextView title = new TextView(this);
-        title.setText("TinyASR · STT trên máy");
-        title.setTextSize(20);
-        root.addView(title);
+        title.setText("TinyASR");
+        title.setTextSize(30f);
+        title.setTextColor(0xFFFFFFFF);
+        title.setTypeface(Typeface.create("sans-serif-black", Typeface.NORMAL));
+        title.setLetterSpacing(0.03f);
+        col.addView(title);
 
+        TextView sub = new TextView(this);
+        sub.setText("Speech to text hoàn toàn trên máy · không cần mạng");
+        sub.setTextSize(12.5f);
+        sub.setTextColor(0xB3FFFFFF);
+        sub.setPadding(0, GlassUi.dp(this, 2), 0, GlassUi.dp(this, 12));
+        col.addView(sub);
+
+        // ---- status chip ----
         statusView = new TextView(this);
         statusView.setText("Đang khởi động…");
-        statusView.setTextSize(13);
-        statusView.setPadding(0, pad / 2, 0, pad / 2);
-        root.addView(statusView);
+        statusView.setTextSize(12.5f);
+        statusView.setTextColor(0xD9FFFFFF);
+        statusView.setBackground(GlassUi.glassCard(this, 18));
+        statusView.setPadding(GlassUi.dp(this, 14), GlassUi.dp(this, 9), GlassUi.dp(this, 14), GlassUi.dp(this, 9));
+        col.addView(statusView, new LinearLayout.LayoutParams(MATCH, WRAP));
 
+        // ---- record pill ----
+        recBtn = new Button(this);
+        styleButton(recBtn, 17f);
+        recBtn.setEnabled(false);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(MATCH, GlassUi.dp(this, 58));
+        rlp.topMargin = GlassUi.dp(this, 14);
+        col.addView(recBtn, rlp);
+        styleRec(false);
+
+        // ---- file / language row ----
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, pad / 2, 0, pad / 2);
-
-        recBtn = new Button(this);
-        recBtn.setText("● Ghi âm");
-        recBtn.setEnabled(false);
-        row.addView(recBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f));
+        LinearLayout.LayoutParams lpRow = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lpRow.topMargin = GlassUi.dp(this, 10);
 
         fileBtn = new Button(this);
+        styleButton(fileBtn, 14f);
         fileBtn.setText("Chọn file");
+        fileBtn.setBackground(GlassUi.glassPill(this, false));
         fileBtn.setEnabled(false);
-        row.addView(fileBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        root.addView(row);
-
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row.addView(fileBtn, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 50), 1f));
 
         langBtn = new Button(this);
-        langBtn.setText("Ngôn ngữ: " + LANG_LABELS[langIdx]);
-        row2.addView(langBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.6f));
+        styleButton(langBtn, 14f);
+        langBtn.setText("Ngôn ngữ · " + LANG_LABELS[langIdx]);
+        langBtn.setBackground(GlassUi.glassPill(this, false));
+        LinearLayout.LayoutParams lpl = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 50), 1.3f);
+        lpl.leftMargin = GlassUi.dp(this, 10);
+        row.addView(langBtn, lpl);
+        col.addView(row, lpRow);
 
-        Button clearBtn = new Button(this);
-        clearBtn.setText("Xoá");
-        row2.addView(clearBtn, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        root.addView(row2);
+        // ---- transcript glass card ----
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(GlassUi.glassCard(this, 26));
+        int cp = GlassUi.dp(this, 16);
+        card.setPadding(cp, cp, cp, cp);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(MATCH, 0, 1f);
+        clp.topMargin = GlassUi.dp(this, 12);
+        col.addView(card, clp);
 
         scroller = new ScrollView(this);
-        scroller.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        scroller.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        scroller.setVerticalScrollBarEnabled(false);
         outView = new TextView(this);
-        outView.setTextSize(18);
+        outView.setTextSize(19f);
+        outView.setTextColor(0xF2FFFFFF);
         outView.setTextIsSelectable(true);
         outView.setGravity(Gravity.START);
+        outView.setLineSpacing(GlassUi.dp(this, 3), 1f);
         outView.setText("Văn bản sẽ hiện ở đây.");
         scroller.addView(outView);
-        root.addView(scroller);
+        card.addView(scroller, new LinearLayout.LayoutParams(MATCH, MATCH));
+
+        // ---- clear pill ----
+        Button clearBtn = new Button(this);
+        styleButton(clearBtn, 13f);
+        clearBtn.setText("Xoá văn bản");
+        clearBtn.setBackground(GlassUi.glassPill(this, false));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(GlassUi.dp(this, 136), GlassUi.dp(this, 42));
+        blp.gravity = Gravity.CENTER_HORIZONTAL;
+        blp.topMargin = GlassUi.dp(this, 12);
+        blp.bottomMargin = GlassUi.dp(this, 4);
+        col.addView(clearBtn, blp);
 
         setContentView(root);
 
@@ -142,6 +193,29 @@ public class MainActivity extends Activity {
         });
 
         new Thread(this::initEngine, "tinyasr-init").start();
+    }
+
+    /** Flat, non-uppercase buttons with translucent padding (we supply the backgrounds). */
+    private void styleButton(Button b, float sizeSp) {
+        b.setAllCaps(false);
+        b.setTextSize(sizeSp);
+        b.setTextColor(0xFFFFFFFF);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setLetterSpacing(0.01f);
+        b.setStateListAnimator(null);
+        b.setMinHeight(0);
+        b.setMinWidth(0);
+        b.setPadding(GlassUi.dp(this, 8), 0, GlassUi.dp(this, 8), 0);
+        b.setIncludeFontPadding(false);
+    }
+
+    /** Swap the record button between idle (blue-violet) and recording (pink-orange) states. */
+    private void styleRec(boolean recording) {
+        recBtn.setBackground(recording
+                ? GlassUi.accentPill(this, 0xFFFF5C7A, 0xFFFF9A5C)
+                : GlassUi.accentPill(this, 0xFF4E8CFF, 0xFF7B61FF));
+        recBtn.setText(recording ? "■  Dừng" : "●  Ghi âm");
+        recBtn.setTextColor(0xFFFFFFFF);
     }
 
     // ---------- engine / assets ----------
@@ -208,7 +282,7 @@ public class MainActivity extends Activity {
             try {
                 ensureModelsFor(next);
                 langIdx = next;
-                ui(() -> { langBtn.setText("Ngôn ngữ: " + LANG_LABELS[next]); });
+                ui(() -> { langBtn.setText("Ngôn ngữ · " + LANG_LABELS[next]); });
                 status("Sẵn sàng (" + LANG_LABELS[next] + ").");
             } catch (Throwable t) {
                 status("Lỗi đổi ngôn ngữ: " + t.getMessage());
@@ -246,7 +320,7 @@ public class MainActivity extends Activity {
         if (busy) return;
         busy = true;
         recording = true;
-        recBtn.setText("■ Dừng");
+        styleRec(true);
         status("Đang ghi âm…");
         final int myIdx = langIdx;
         recThread = new Thread(() -> {
@@ -278,7 +352,7 @@ public class MainActivity extends Activity {
                 if (ar != null) { try { ar.stop(); } catch (Exception ignored) {} ar.release(); }
                 recording = false;
                 busy = false;
-                ui(() -> recBtn.setText("● Ghi âm"));
+                ui(() -> styleRec(false));
                 status("Đã dừng. Bấm ● Ghi âm để tiếp tục (văn bản nối tiếp).");
             }
         }, "tinyasr-record");
@@ -566,68 +640,5 @@ public class MainActivity extends Activity {
         recording = false;
         if (model != 0) Native.freeModel(model);
         model = 0;
-    }
-
-    // ---------- resampler (any rate/channels → 16 kHz mono float) ----------
-
-    /**
-     * Streaming linear-interpolation resampler: arbitrary PCM (16-bit or float, mono or multichannel)
-     * to mono float at 16 kHz. Carries the interpolation phase and the previous chunk's last frame
-     * across calls, so chunk boundaries are seamless.
-     */
-    static final class Resampler {
-        private final int ch;
-        private final double step; // input frames per output frame
-        private double carry = 0.0; // next output position in this chunk's frame coordinates
-        private float last = 0f;    // last frame of the previous chunk (local index -1)
-
-        Resampler(int srcRate, int channels) {
-            this.ch = Math.max(1, channels);
-            this.step = Math.max(1.0, srcRate / 16000.0);
-        }
-
-        private float frameMono(ByteBuffer bb, boolean isFloat) {
-            float sum = 0f;
-            for (int c = 0; c < ch; c++) {
-                if (isFloat) sum += bb.getFloat();
-                else sum += bb.getShort() / 32768f;
-            }
-            return sum / ch;
-        }
-
-        float[] processPcm16(ByteBuffer bb, int sampleCount) {
-            int frames = sampleCount / ch;
-            float[] mono = new float[frames];
-            for (int i = 0; i < frames; i++) mono[i] = frameMono(bb, false);
-            return resample(mono, frames);
-        }
-
-        float[] processFloat(ByteBuffer bb, int sampleCount) {
-            int frames = sampleCount / ch;
-            float[] mono = new float[frames];
-            for (int i = 0; i < frames; i++) mono[i] = frameMono(bb, true);
-            return resample(mono, frames);
-        }
-
-        float[] resample(float[] mono, int frames) {
-            if (frames <= 0) return new float[0];
-            List<Float> out = new ArrayList<>(Math.max(16, (int) (frames / step) + 2));
-            double q = carry;
-            if (q < -1.0) q = -1.0; // guard: never step before the carried frame
-            while (true) {
-                int i0 = (int) Math.floor(q);
-                if (i0 + 1 >= frames) break;
-                double frac = q - i0;
-                float a = i0 < 0 ? last : mono[i0];
-                float b = mono[i0 + 1];
-                out.add((float) (a + frac * (b - a)));
-                q += step;
-            }
-            carry = q - frames; // next chunk: same global time expressed relative to its first frame
-            last = mono[frames - 1];
-            float[] res = new float[out.size()];
-            for (int i = 0; i < res.length; i++) res[i] = out.get(i);
-            return res;
-        }
     }
 }
