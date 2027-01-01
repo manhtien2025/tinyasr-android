@@ -20,17 +20,19 @@ else
 fi
 
 echo "=== [2/3] JNI smoke test (host x86_64 JVM + real model) ==="
-rm -rf /tmp/tt/classes && mkdir -p /tmp/tt/classes
+rm -rf /tmp/tt/classes && mkdir -p /tmp/tt/classes /tmp/tt/hostlib
+# Native's static block calls System.loadLibrary("tinyasr_jni"): expose the host build under that name
+ln -sf /opt/build/out/libtinyasr_jni_host.so /tmp/tt/hostlib/libtinyasr_jni.so
 if javac -d /tmp/tt/classes "$JAVA_DIR/Native.java" /tmp/Test.java; then
   cd /tmp/tt
-  java -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
+  java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
     /opt/build/out/libtinyasr_jni_host.so /tmp/tt/en-ru-uk.tzf /tmp/tt/silero_vad.onnx \
     "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav 2>&1 \
     | grep -E '^(version=|chunkMs=|progress=|FIN |elapsed_ms=|HOST_JNI_OK|Exception|Error)' \
     | cut -c1-300
   # fail if HOST_JNI_OK missing
   cd /tmp/tt
-  java -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
+  java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
     /opt/build/out/libtinyasr_jni_host.so /tmp/tt/en-ru-uk.tzf /tmp/tt/silero_vad.onnx \
     "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav 2>/dev/null | grep -q HOST_JNI_OK \
     && echo "JNI_SMOKE_OK" || { echo "JNI_SMOKE_FAILED"; rc=1; }
@@ -42,6 +44,25 @@ echo "=== [3/3] Android APK build ==="
 cd "$APP"
 /opt/gradle-8.7/bin/gradle --no-daemon -q assembleDebug 2>&1 | grep -E 'error|FAILED|BUILD' | head -20
 ls -la app/build/outputs/apk/debug/app-debug.apk 2>/dev/null || { echo "APK MISSING"; rc=1; }
+
+echo "=== [4/4] APK sanity checks ==="
+APK=$APP/app/build/outputs/apk/debug/app-debug.apk
+if [ -f "$APK" ]; then
+  unzip -l "$APK" | grep -q "lib/arm64-v8a/libtinyasr_jni.so" && echo "PASS apk contains lib/arm64-v8a/libtinyasr_jni.so" || { echo "FAIL missing native lib in APK"; rc=1; }
+  for m in vi.tzf en-ru-uk.tzf silero_vad.onnx tinypar.tpar; do
+    unzip -l "$APK" | grep -q "assets/models/$m" && echo "PASS apk contains models/$m" || { echo "FAIL missing models/$m"; rc=1; }
+  done
+  # the static loader must actually be in the dex, otherwise the lib is never loaded on device
+  rm -f /tmp/tt/apk/*.dex 2>/dev/null; mkdir -p /tmp/tt/apk
+  (cd /tmp/tt/apk && unzip -o -q "$APK" "*.dex")
+  cat /tmp/tt/apk/*.dex | grep -a -q "tinyasr_jni" && echo "PASS dex calls loadLibrary(tinyasr_jni)" || { echo "FAIL dex has no tinyasr_jni loadLibrary call"; rc=1; }
+  cat /tmp/tt/apk/*.dex | grep -a -q "loadLibrary" || { echo "FAIL no loadLibrary call in dex"; rc=1; }
+  AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt 2>/dev/null | tail -1)
+  if [ -n "$AAPT" ]; then
+    PERMS=$("$AAPT" dump badging "$APK" | grep "uses-permission" | grep -v RECORD_AUDIO || true)
+    [ -z "$PERMS" ] && echo "PASS only RECORD_AUDIO permission (no INTERNET)" || { echo "FAIL unexpected permissions: $PERMS"; rc=1; }
+  fi
+fi
 
 echo "=== RESULT: rc=$rc ==="
 exit $rc

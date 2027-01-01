@@ -36,29 +36,43 @@ final class GlassUi {
 
     private static final class Backdrop extends Drawable {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private Shader[] shaders;     // cached for the current bounds size
+        private int cachedW = -1, cachedH = -1;
 
         @Override
         public void draw(Canvas c) {
             Rect b = getBounds();
-            float w = b.width(), h = b.height();
+            int w = b.width(), h = b.height();
             if (w <= 0 || h <= 0) return;
-            p.setShader(new LinearGradient(w * 0.1f, 0f, w * 0.55f, h,
-                    new int[]{0xFF0B1026, 0xFF191C42, 0xFF0A1826},
-                    new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(b, p);
-            glow(c, b, w * 0.10f, h * 0.06f, w * 0.95f, 0x885B8CFF);
-            glow(c, b, w * 0.98f, h * 0.42f, w * 0.80f, 0x707A5CFF);
-            glow(c, b, w * 0.55f, h * 1.02f, w * 0.95f, 0x6600D8B4);
-            glow(c, b, w * 0.30f, h * 0.82f, w * 0.60f, 0x4DFF5C9A);
+            if (w != cachedW || h != cachedH) {
+                shaders = buildShaders(w, h);
+                cachedW = w;
+                cachedH = h;
+            }
+            for (Shader sh : shaders) {
+                p.setShader(sh);
+                c.drawRect(b, p);
+            }
             p.setShader(null);
         }
 
-        private void glow(Canvas c, Rect b, float cx, float cy, float radius, int core) {
+        private static Shader[] buildShaders(float w, float h) {
+            return new Shader[]{
+                    new LinearGradient(w * 0.1f, 0f, w * 0.55f, h,
+                            new int[]{0xFF0B1026, 0xFF191C42, 0xFF0A1826},
+                            new float[]{0f, 0.52f, 1f}, Shader.TileMode.CLAMP),
+                    glow(w * 0.10f, h * 0.06f, w * 0.95f, 0x885B8CFF),
+                    glow(w * 0.98f, h * 0.42f, w * 0.80f, 0x707A5CFF),
+                    glow(w * 0.55f, h * 1.02f, w * 0.95f, 0x6600D8B4),
+                    glow(w * 0.30f, h * 0.82f, w * 0.60f, 0x4DFF5C9A),
+            };
+        }
+
+        private static Shader glow(float cx, float cy, float radius, int core) {
             int mid = (core & 0x00FFFFFF) | (((core >>> 24) / 2) << 24);
             int end = core & 0x00FFFFFF;
-            p.setShader(new RadialGradient(cx, cy, radius,
-                    new int[]{core, mid, end}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP));
-            c.drawRect(b, p);
+            return new RadialGradient(cx, cy, radius,
+                    new int[]{core, mid, end}, new float[]{0f, 0.45f, 1f}, Shader.TileMode.CLAMP);
         }
 
         @Override public void setAlpha(int alpha) { /* colours carry their own alpha */ }

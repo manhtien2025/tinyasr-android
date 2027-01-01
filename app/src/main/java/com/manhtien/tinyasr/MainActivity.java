@@ -31,6 +31,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
@@ -57,9 +58,11 @@ public class MainActivity extends Activity {
     private ScrollView scroller;
 
     private int langIdx = 0;
-    private long model = 0;
+    private long model = 0;                      // guarded by modelLock; 0 = not loaded
     private String loadedModel = null;
     private volatile boolean engineReady = false;
+    private volatile boolean destroyed = false;  // set in onDestroy: workers free the model on exit
+    private final Object modelLock = new Object();
 
     private volatile boolean recording = false;
     private Thread recThread;
@@ -237,19 +240,39 @@ public class MainActivity extends Activity {
                         ver, LANG_LABELS[langIdx], (System.currentTimeMillis() - t0) / 1000, (System.currentTimeMillis() - t0) % 1000 / 100));
             });
         } catch (Throwable t) {
-            status("Lỗi khởi động: " + t.getMessage());
+            status("Lỗi khởi động: " + t);
         }
     }
 
-    /** Extract gzip assets to filesDir (once) and load the chosen language pack. */
+    /** Extract gzip assets to filesDir (once) and load the chosen language pack.
+     *  Loads the new pack FIRST and only then swaps and frees the old one, so a failed
+     *  switch leaves the previous (working) model in place instead of model == 0. */
     private void ensureModelsFor(int idx) throws IOException {
         File vad = ensureExtracted("silero_vad.onnx", "silero_vad.onnx");
         File para = ensureExtracted("tinypar.tpar", "tinypar.tpar");
         File asr = ensureExtracted(LANG_MODELS[idx], LANG_MODELS[idx]);
-        if (model != 0) { Native.freeModel(model); model = 0; loadedModel = null; }
         status("Đang nạp model " + LANG_LABELS[idx] + "…");
-        model = Native.load(asr.getAbsolutePath(), vad.getAbsolutePath(), para.getAbsolutePath());
-        loadedModel = LANG_MODELS[idx];
+        long fresh = Native.load(asr.getAbsolutePath(), vad.getAbsolutePath(), para.getAbsolutePath());
+        if (fresh == 0) throw new IOException("tinyasr_load_file thất bại: " + LANG_MODELS[idx]);
+        long old;
+        synchronized (modelLock) {
+            old = model;
+            model = fresh;
+            loadedModel = LANG_MODELS[idx];
+        }
+        if (old != 0) Native.freeModel(old);
+    }
+
+    /** Called from a worker's finally block: if the Activity is gone, free the model now that no job runs. */
+    private void releaseModelIfDestroyed() {
+        if (!destroyed) return;
+        synchronized (modelLock) {
+            if (model != 0) { Native.freeModel(model); model = 0; loadedModel = null; }
+        }
+    }
+
+    private long currentModel() {
+        synchronized (modelLock) { return model; }
     }
 
     private File ensureExtracted(String assetName, String outName) throws IOException {
@@ -285,9 +308,10 @@ public class MainActivity extends Activity {
                 ui(() -> { langBtn.setText("Ngôn ngữ · " + LANG_LABELS[next]); });
                 status("Sẵn sàng (" + LANG_LABELS[next] + ").");
             } catch (Throwable t) {
-                status("Lỗi đổi ngôn ngữ: " + t.getMessage());
+                status("Lỗi đổi ngôn ngữ: " + t);
             } finally {
                 busy = false;
+                releaseModelIfDestroyed();
             }
         }).start();
     }
@@ -333,7 +357,7 @@ public class MainActivity extends Activity {
                 ar = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, sr,
                         AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT, bufBytes);
                 if (ar.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("AudioRecord init failed");
-                sess = Native.sessionNew(model, LANG_CODES[myIdx]);
+                sess = Native.sessionNew(currentModel(), LANG_CODES[myIdx]);
                 ar.startRecording();
                 float[] buf = new float[1600]; // 100 ms
                 while (recording) {
@@ -346,7 +370,7 @@ public class MainActivity extends Activity {
                 byte[] ev = Native.sessionFinish(sess);
                 if (ev != null) onEvents(ev, false);
             } catch (Throwable t) {
-                status("Lỗi ghi âm: " + t.getMessage());
+                status("Lỗi ghi âm: " + t);
             } finally {
                 if (sess != 0) Native.sessionFree(sess);
                 if (ar != null) { try { ar.stop(); } catch (Exception ignored) {} ar.release(); }
@@ -354,6 +378,7 @@ public class MainActivity extends Activity {
                 busy = false;
                 ui(() -> styleRec(false));
                 status("Đã dừng. Bấm ● Ghi âm để tiếp tục (văn bản nối tiếp).");
+                releaseModelIfDestroyed();
             }
         }, "tinyasr-record");
         recThread.start();
@@ -399,7 +424,7 @@ public class MainActivity extends Activity {
                 if (track < 0) throw new IOException("Không có track âm thanh trong file.");
                 ex.selectTrack(track);
                 String mime = fmt.getString(MediaFormat.KEY_MIME);
-                fh = Native.fileNew(model, LANG_CODES[myIdx]);
+                fh = Native.fileNew(currentModel(), LANG_CODES[myIdx]);
 
                 final long handle = fh;
                 if ("audio/raw".equals(mime)) {
@@ -407,7 +432,7 @@ public class MainActivity extends Activity {
                     int ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                     int enc = fmt.containsKey(MediaFormat.KEY_PCM_ENCODING) ? fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) : 2;
                     Resampler rs = new Resampler(rate, ch);
-                    ByteBuffer bb = ByteBuffer.allocate(64 * 1024);
+                    ByteBuffer bb = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
                     while (true) {
                         bb.clear();
                         int sz = ex.readSampleData(bb, 0);
@@ -424,26 +449,28 @@ public class MainActivity extends Activity {
                 drainFile(handle);
                 status("Xong file.");
             } catch (Throwable t) {
-                err = t.getMessage();
+                err = String.valueOf(t);
             } finally {
                 if (fh != 0) Native.fileFree(fh);
                 ex.release();
                 busy = false;
                 if (err != null) status("Lỗi file: " + err);
+                releaseModelIfDestroyed();
             }
         }, "tinyasr-file").start();
     }
 
     private void decodeWithCodec(MediaExtractor ex, MediaFormat fmt, String mime, long handle) throws IOException {
-        MediaCodec dec = MediaCodec.createDecoderByType(mime);
-        dec.configure(fmt, null, null, 0);
-        dec.start();
+        MediaCodec dec = null;
         MediaFormat outFmt = fmt;
         Resampler rs = new Resampler(fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE), fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT));
         boolean sawInputEos = false, sawOutputEos = false;
         int idle = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         try {
+            dec = MediaCodec.createDecoderByType(mime);
+            dec.configure(fmt, null, null, 0);
+            dec.start();
             while (!sawOutputEos) {
                 if (!sawInputEos) {
                     int inIdx = dec.dequeueInputBuffer(10000);
@@ -482,10 +509,14 @@ public class MainActivity extends Activity {
                 }
             }
         } finally {
-            try { dec.stop(); } catch (Exception ignored) {}
-            dec.release();
+            if (dec != null) {
+                try { dec.stop(); } catch (Exception ignored) {}
+                dec.release();
+            }
         }
     }
+
+    private long lastStatusAt = 0;
 
     private void feedFile(long handle, float[] pcm) {
         if (pcm == null || pcm.length == 0) return;
@@ -500,9 +531,13 @@ public class MainActivity extends Activity {
             Native.filePush(handle, chunk, n);
             drainFile(handle);
             off += n;
-            float prog = Native.fileProgress(handle);
-            float pos = Native.filePosition(handle);
-            status(String.format(Locale.US, "Đang xử lý file… %d%% · %.1fs", Math.round(prog * 100), pos));
+            long now = System.currentTimeMillis();
+            if (now - lastStatusAt >= 100) { // ~10 Hz is plenty for a progress label
+                lastStatusAt = now;
+                float prog = Native.fileProgress(handle);
+                float pos = Native.filePosition(handle);
+                status(String.format(Locale.US, "Đang xử lý file… %d%% · %.1fs", Math.round(prog * 100), pos));
+            }
         }
     }
 
@@ -637,8 +672,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        destroyed = true;
         recording = false;
-        if (model != 0) Native.freeModel(model);
-        model = 0;
+        // If a record/file/language worker is still running it holds the model; that worker frees it
+        // from its own finally block (releaseModelIfDestroyed) once it has released its handles.
+        if (!busy) releaseModelIfDestroyed();
     }
 }

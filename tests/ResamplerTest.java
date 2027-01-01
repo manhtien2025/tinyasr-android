@@ -109,8 +109,55 @@ public class ResamplerTest {
         check("8k→16k length", Math.abs(out8.length - 16000) <= 40, "len=" + out8.length);
         check("8k→16k pitch", Math.abs(estFreq(out8, 16000) - 440.0) < 12.0, "f=" + estFreq(out8, 16000));
 
+
+        // 6) stereo pcm16 chunks split MID-FRAME (odd sample count) must match frame-aligned chunks
+        float[] ok48 = runPcm16Stereo(8192);
+        float[] mid48 = runPcm16Stereo(8193);
+        double worstMid = 0;
+        int nM = Math.min(ok48.length, mid48.length);
+        for (int i = 0; i < nM; i++) worstMid = Math.max(worstMid, Math.abs(ok48[i] - mid48[i]));
+        check("stereo pcm16 mid-frame split", ok48.length == mid48.length && worstMid < 1e-4,
+                "len " + mid48.length + " vs " + ok48.length + " worst=" + worstMid);
+
+        // 7) float samples outside [-1,1] are clamped
+        Resampler rc = new Resampler(16000, 1);
+        ByteBuffer big = ByteBuffer.allocate(4 * 400).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 400; i++) big.putFloat(i % 2 == 0 ? 2.5f : -3.0f);
+        big.flip();
+        float[] outc = rc.processFloat(big, 400);
+        check("float clamped to [-1,1]", Math.abs(outc.length - 400) <= 2 && maxAbs(outc) <= 1.0f, "len=" + outc.length + " max=" + maxAbs(outc));
+
+        // 8) malformed rate 0 must pass through, not expand 100x
+        Resampler rz = new Resampler(0, 1);
+        ByteBuffer bz = ByteBuffer.allocate(2 * 1000).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 1000; i++) bz.putShort((short) 1000);
+        bz.flip();
+        float[] outz = rz.processPcm16(bz, 1000);
+        check("rate=0 pass-through", outz.length <= 1002, "len=" + outz.length);
+
         System.out.println(failures == 0 ? "ALL_RESAMPLER_TESTS_PASS" : ("FAILURES=" + failures));
         if (failures != 0) System.exit(1);
+    }
+
+
+    private static float[] runPcm16Stereo(int shortsPerChunk) {
+        int frames = 48000;
+        ByteBuffer pcm = ByteBuffer.allocate(frames * 2 * 2).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < frames; i++) {
+            short v = (short) (0.5 * 32767 * Math.sin(2 * Math.PI * 440.0 * i / 48000));
+            pcm.putShort(v).putShort((short) -v);
+        }
+        pcm.flip();
+        Resampler rs = new Resampler(48000, 2);
+        java.util.List<float[]> parts = new java.util.ArrayList<>();
+        while (pcm.remaining() >= 2) {
+            int count = Math.min(shortsPerChunk, pcm.remaining() / 2);
+            ByteBuffer slice = pcm.slice().order(ByteOrder.LITTLE_ENDIAN);
+            slice.limit(count * 2);
+            parts.add(rs.processPcm16(slice, count));
+            pcm.position(pcm.position() + count * 2);
+        }
+        return concat(parts);
     }
 
     private static float maxAbs(float[] x) {
