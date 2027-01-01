@@ -67,6 +67,10 @@ final class TranslateEngine {
     static String langName(String code) {
         if ("vi".equals(code)) return "Vietnamese";
         if ("en".equals(code)) return "English";
+        if ("zh".equals(code) || "zh-Hans".equals(code)) return "Simplified Chinese";
+        if ("zh-Hant".equals(code)) return "Traditional Chinese";
+        if ("ja".equals(code)) return "Japanese";
+        if ("ko".equals(code)) return "Korean";
         return code == null || code.isEmpty() ? "the source language" : code;
     }
 

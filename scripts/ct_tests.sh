@@ -67,7 +67,7 @@ if [ -f "$APK" ]; then
   for s in load sessionNew fileNew lidLoad lidDetect; do
     grep -q "Java_com_manhtien_tinyasr_Native_${s}\$" <<< "$SYMS" && echo "PASS arm64 lib exports Native.${s}" || { echo "FAIL arm64 lib missing Native.${s} — run build_native.sh and copy out/libtinyasr_jni.so"; rc=1; }
   done
-  for m in vi.tzf en-ru-uk.tzf silero_vad.onnx tinylid.bin tinypar.tpar; do
+  for m in vi.tzf en-ru-uk.tzf zh.tzf ja.tzf ko.tzf silero_vad.onnx tinylid.bin tinypar.tpar; do
     unzip -l "$APK" | grep -q "assets/models/$m" && echo "PASS apk contains models/$m" || { echo "FAIL missing models/$m"; rc=1; }
   done
   # the static loader must actually be in the dex, otherwise the lib is never loaded on device

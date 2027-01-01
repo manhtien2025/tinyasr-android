@@ -66,9 +66,9 @@ public class MainActivity extends Activity {
     private static final int REQ_MODEL = 5;
 
     // languages offered in the UI: label, tinyasr lang code, model pack asset file
-    private static final String[] LANG_LABELS = {"Tiếng Việt", "English"};
-    private static final String[] LANG_CODES = {"vi", "en"};
-    private static final String[] LANG_MODELS = {"vi.tzf", "en-ru-uk.tzf"};
+    private static final String[] LANG_LABELS = {"Tiếng Việt", "English", "Tiếng Trung", "Tiếng Nhật", "Tiếng Hàn"};
+    private static final String[] LANG_CODES = {"vi", "en", "zh-Hans", "ja", "ko"};
+    private static final String[] LANG_MODELS = {"vi.tzf", "en-ru-uk.tzf", "zh.tzf", "ja.tzf", "ko.tzf"};
 
     // ---------- UI ----------
     private TextView statusView, outView;
@@ -79,9 +79,9 @@ public class MainActivity extends Activity {
     private ScrollView scroller;
 
     // ---------- engine state ----------
-    private final boolean[] langSel = {true, false};      // bilingual = two checked
+    private final boolean[] langSel = {true, false, false, false, false}; // checked = usable as a source
     private int[] selIdx = {0};                            // active selection
-    private final long[] models = new long[2];             // ASR model handle per language (0 = not loaded)
+    private final long[] models = new long[LANG_LABELS.length]; // ASR model handle per language (0 = not loaded)
     private final Object modelLock = new Object();
     private volatile boolean engineReady = false;
     private volatile boolean destroyed = false;
@@ -400,8 +400,9 @@ public class MainActivity extends Activity {
     private void status(String s) { ui(() -> statusView.setText(s)); }
 
     private String langButtonText() {
-        if (langSel[0] && langSel[1]) return "Ngôn ngữ · Song ngữ";
-        if (langSel[1]) return "Ngôn ngữ · English";
+        int[] sel = selFromChecked();
+        if (sel.length >= 2) return "Ngôn ngữ · Song ngữ";
+        if (sel.length == 1) return "Ngôn ngữ · " + LANG_LABELS[sel[0]];
         return "Ngôn ngữ · Tiếng Việt";
     }
 
@@ -513,25 +514,41 @@ public class MainActivity extends Activity {
 
     private void showLangDialog() {
         if (busy) return;
-        final boolean[] checked = langSel.clone();
+        int cur = 0;
+        for (int i = 0; i < langSel.length; i++) if (langSel[i]) { cur = i; break; }
+        final int[] pick = {cur};
         new AlertDialog.Builder(this)
                 .setTitle("Ngôn ngữ nhận dạng")
-                .setMultiChoiceItems(LANG_LABELS, checked, (d, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton("Áp dụng", (d, w) -> applyLangs(checked))
+                .setSingleChoiceItems(LANG_LABELS, cur, (d, which) -> pick[0] = which)
+                .setPositiveButton("Áp dụng", (d, w) -> {
+                    boolean[] b = new boolean[LANG_LABELS.length];
+                    b[pick[0]] = true;
+                    applyLangs(b);
+                })
                 .setNegativeButton("Huỷ", null)
-                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> applyLangs(new boolean[]{true, true}))
+                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> {
+                    boolean[] bi = new boolean[LANG_LABELS.length];
+                    bi[0] = true; bi[1] = true;
+                    applyLangs(bi);
+                })
                 .show();
     }
 
     private void applyLangs(boolean[] checked) {
-        if (!checked[0] && !checked[1]) {
+        int n = 0;
+        for (boolean b : checked) if (b) n++;
+        if (n == 0) {
             status("Phải chọn ít nhất một ngôn ngữ.");
             return;
         }
-        boolean same = checked[0] == langSel[0] && checked[1] == langSel[1];
+        if (n > 1 && !(n == 2 && checked[0] && checked[1])) {
+            status("Chỉ chọn 1 ngôn ngữ, hoặc Song ngữ Việt + Anh (dịch chỉ chạy với cặp này).");
+            return;
+        }
+        boolean same = true;
+        for (int i = 0; i < langSel.length; i++) if (checked[i] != langSel[i]) same = false;
         if (same) return;
-        langSel[0] = checked[0];
-        langSel[1] = checked[1];
+        System.arraycopy(checked, 0, langSel, 0, langSel.length);
         final int[] want = selFromChecked();
         // Keep the active engine selection in lock-step with the button: bilingual()/Dịch reads selIdx.
         selIdx = want;
@@ -546,7 +563,9 @@ public class MainActivity extends Activity {
                 if (want.length >= 2) ensureLid(); else freeLid();
                 synchronized (modelLock) {
                     for (int i = 0; i < models.length; i++) {
-                        if (models[i] != 0 && (i != want[0] && (want.length < 2 || i != want[1]))) {
+                        boolean keep = false;
+                        for (int w : want) if (w == i) keep = true;
+                        if (models[i] != 0 && !keep) {
                             Native.freeModel(models[i]);
                             models[i] = 0;
                         }
@@ -572,8 +591,13 @@ public class MainActivity extends Activity {
     }
 
     private int[] selFromChecked() {
-        if (langSel[0] && langSel[1]) return new int[]{0, 1};
-        return langSel[1] ? new int[]{1} : new int[]{0};
+        int n = 0;
+        for (boolean b : langSel) if (b) n++;
+        int[] out = new int[Math.max(n, 1)];
+        int k = 0;
+        for (int i = 0; i < langSel.length; i++) if (langSel[i]) out[k++] = i;
+        if (k == 0) out[0] = 0;
+        return out;
     }
 
     // ---------- live recording ----------
@@ -863,6 +887,7 @@ public class MainActivity extends Activity {
                         drainFile(handle, base);
                         Native.fileFree(fh);
                         fh = 0;
+                        render("", true);
                         start = end;
                         postProgress((int) Math.round(150 + 850.0 * start / total));
                     }
@@ -1189,7 +1214,7 @@ public class MainActivity extends Activity {
                 pendingNewline = false;
                 if (committed.length() > 0) {
                     char last = committed.charAt(committed.length() - 1);
-                    if (last != '\n' && last != ' ') committed.append(' ');
+                    if (last != '\n' && last != ' ' && !(isCjk(last) || isCjk(t.charAt(0)))) committed.append(' ');
                 }
                 committed.append(t);
                 if (doc != null) {
@@ -1219,7 +1244,7 @@ public class MainActivity extends Activity {
             } else {
                 if (committed.length() > 0) {
                     char last = committed.charAt(committed.length() - 1);
-                    if (last != '\n' && last != ' ') committed.append(' ');
+                    if (last != '\n' && last != ' ' && !(isCjk(last) || isCjk(text.trim().charAt(0)))) committed.append(' ');
                 }
                 committed.append(text.trim());
                 if (doc != null) synchronized (doc) { doc.segs.add(newSeg(text.trim(), s, e, fileLang)); }
@@ -1310,6 +1335,12 @@ public class MainActivity extends Activity {
     }
 
     /** Whitespace between blocks; a translated line forces the next piece onto a new line. */
+    /** CJK scripts (Han, kana, hangul, CJK punctuation) run together without spaces. */
+    private static boolean isCjk(char c) {
+        return (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+                || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
+    }
+
     private static void appendSep(StringBuilder sb) {
         if (sb.length() == 0) return;
         char last = sb.charAt(sb.length() - 1);

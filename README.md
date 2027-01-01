@@ -7,7 +7,7 @@ Không có quyền INTERNET trong manifest: model, VAD, bộ tách câu và mode
 ## Tính năng
 - **Ghi âm trực tiếp** (16 kHz mono float từ `AudioRecord`) → phụ đề thời gian thực, chữ tự ổn định khi hết câu.
 - **Chọn file** (m4a, wav, mp3, mp4/webm có audio track…) → giải mã bằng `MediaCodec`, resample về 16 kHz, xuất văn bản có timestamp.
-- **Chọn ngôn ngữ, có chế độ song ngữ**: Tiếng Việt (`vi.tzf`, WER 6.8% FLEURS), English/Russian/Ukrainian (`en-ru-uk.tzf`), hoặc **Song ngữ Việt + Anh** — nhận diện ngôn ngữ tự động bằng `tinylid` (theo từng cửa sổ 25 s khi xử lý file; với ghi âm trực tiếp thì tự chuyển session ở ranh giới câu khi ngôn ngữ nói đổi).
+- **Chọn ngôn ngữ, có chế độ song ngữ**: Tiếng Việt (`vi.tzf`, WER 6.8% FLEURS), English/Russian/Ukrainian (`en-ru-uk.tzf`), **Tiếng Trung** (`zh.tzf`, zh-Hans), **Tiếng Nhật** (`ja.tzf`), **Tiếng Hàn** (`ko.tzf`), hoặc **Song ngữ Việt + Anh** — nhận diện ngôn ngữ tự động bằng `tinylid` (theo từng cửa sổ 25 s khi xử lý file; với ghi âm trực tiếp thì tự chuyển session ở ranh giới câu khi ngôn ngữ nói đổi).
 - **Xử lý file có thanh tiến trình, Tạm dừng / Tiếp tục và Huỷ**: tiến trình 0–100% (giải mã 0–15%, nhận dạng cuốn chiếu theo cửa sổ ~25 s cắt ở chỗ im lặng nhất), tạm dừng/huỷ kiểm tra liên tục trong vòng lặp; huỷ giữ lại phần đã nhận dạng.
 - **Tự lưu liên tục**: mỗi đoạn văn bản commit xong được ghi ngay xuống `filesDir/transcripts/<id>.txt` (ghi file tạm rồi rename, có thread ghi riêng), tắt app giữa chừng không mất dữ liệu.
 - **Xuất file**: `.txt` (văn bản thuần) hoặc `.srt` (phụ đề có timestamp, lấy từ thời gian từng từ/đoạn) qua hộp thoại "Lưu thành" của hệ thống.
@@ -39,10 +39,11 @@ Không có quyền INTERNET trong manifest: model, VAD, bộ tách câu và mode
 ## Build
 Cần: **JDK 21** (LiteRT-LM 0.19.1 là class file v65), Android SDK 34, NDK 27.2, Rust + target `aarch64-linux-android`.
 ```bash
-# 1) model (không commit vào repo vì ~80 MB)
+# 1) model (không commit vào repo vì ~230 MB; gz trong assets ~127 MB → APK ~130 MB)
 mkdir -p app/src/main/assets/models && cd app/src/main/assets/models
-curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/vi.tzf.gz
-curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz
+for m in vi en-ru-uk zh ja ko; do
+  curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/$m.tzf.gz
+done
 curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz
 curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz
 curl -L -O https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/tinylid.bin.gz
