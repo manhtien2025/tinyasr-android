@@ -20,7 +20,7 @@ Không có quyền INTERNET trong manifest: model, VAD, bộ tách câu và mode
 ## Dịch (cần model .litertlm)
 - Model: `gemma-4-E2B-it.litertlm` — 2.48 GB (2,481,831,936 bytes), Apache 2.0.
   Tải: <https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm>
-- Dùng: bật chip `Dịch` → app báo cần model → bấm **Chọn file model…** → chọn đúng file `.litertlm` đã tải → app copy vào bộ nhớ riêng (cần trống ≈2.5 GB). Chưa có model thì nhận dạng vẫn chạy bình thường.
+- Dùng: bật chip `Dịch` → hộp thoại hiện sẵn link tải (bấm **Chép link** / **Mở link**) → tải file về máy → bấm **Chọn file model…** → chọn đúng file `.litertlm` đã tải → app copy vào bộ nhớ riêng (cần trống ≈2.5 GB). Chưa có model thì nhận dạng vẫn chạy bình thường.
 - Dịch chạy sau khi câu chốt: `TranslateWorker` (1 thread, app-scope) quét các đoạn `PENDING` → mỗi câu một `Conversation` mới (stateless, temperature 0, max 256 token) → ghi bản dịch vào đúng `seg.id` → UI hiện 2 dòng gốc/dịch. Trạng thái dịch (`PENDING/RUNNING/DONE/FAILED/OFF`) lưu trong chính file transcript nên tắt app vẫn dịch tiếp được.
 - Backend: GPU (OpenCL) khi có, tự fallback CPU. LiteRT-LM ghim phiên bản **0.19.1** (bản 0.20.1/0.21.0 biên dịch bằng Java 25 → không dùng được với JDK 21).
 - Chỉ dịch được cặp **Việt ↔ Anh** (chế độ Song ngữ). Chọn 1 ngôn ngữ thì nút Dịch bị khoá.

@@ -2,6 +2,8 @@ package com.manhtien.tinyasr;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -25,6 +27,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -1415,17 +1418,72 @@ public class MainActivity extends Activity {
         }
     }
 
+    static final String MODEL_URL =
+            "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm";
+
     private void showModelDialog() {
+        float dp = getResources().getDisplayMetrics().density;
+        int pad = (int) (20 * dp);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, (int) (8 * dp), pad, 0);
+
+        TextView msg = new TextView(this);
+        msg.setText("App không nhúng model và không dùng mạng.\n\n"
+                + "1. Tải file model (≈2.6 GB): bấm “Chép link” rồi dán vào trình duyệt, hoặc bấm “Mở link”.\n"
+                + "2. Bấm “Chọn file model…” rồi chọn đúng file .litertlm vừa tải.\n"
+                + "3. App copy vào bộ nhớ riêng (cần trống ≈2.6 GB).\n\n"
+                + "Chưa có model thì nhận dạng vẫn chạy bình thường.");
+        box.addView(msg);
+
+        // Link tải điền sẵn — bấm vào link là chép cả URL
+        TextView url = new TextView(this);
+        url.setText(MODEL_URL);
+        url.setTextSize(12);
+        url.setTypeface(Typeface.MONOSPACE);
+        url.setPadding((int) (8 * dp), (int) (8 * dp), (int) (8 * dp), (int) (8 * dp));
+        url.setBackgroundColor(0x228C9EFF);
+        LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ulp.topMargin = (int) (8 * dp);
+        url.setOnClickListener(v -> copyModelLink());
+        box.addView(url, ulp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyBtn = new Button(this);
+        copyBtn.setText("Chép link");
+        copyBtn.setOnClickListener(v -> copyModelLink());
+        Button openBtn = new Button(this);
+        openBtn.setText("Mở link");
+        openBtn.setOnClickListener(v -> openModelLink());
+        row.addView(copyBtn);
+        row.addView(openBtn);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = (int) (8 * dp);
+        box.addView(row, rlp);
+
         new AlertDialog.Builder(this)
                 .setTitle("Cần model dịch (.litertlm)")
-                .setMessage("App không nhúng model và không dùng mạng.\n\n"
-                        + "1. Tải gemma-4-E2B-it.litertlm (≈2.6 GB) về máy.\n"
-                        + "2. Bấm “Chọn file model…” rồi chọn đúng file .litertlm.\n"
-                        + "3. App copy vào bộ nhớ riêng (cần trống ≈2.6 GB).\n\n"
-                        + "Chưa có model thì nhận dạng vẫn chạy bình thường.")
+                .setView(box)
                 .setPositiveButton("Chọn file model…", (dg, w) -> pickModelFile())
                 .setNegativeButton("Đóng", null)
                 .show();
+    }
+
+    private void copyModelLink() {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("model-url", MODEL_URL));
+        Toast.makeText(this, "Đã chép link model — dán vào trình duyệt để tải.", Toast.LENGTH_LONG).show();
+    }
+
+    private void openModelLink() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(MODEL_URL)));
+        } catch (Exception e) {
+            copyModelLink();
+        }
     }
 
     private void pickModelFile() {
