@@ -52,7 +52,10 @@ fi
 
 echo "=== [3/3] Android APK build ==="
 cd "$APP"
-/opt/gradle-8.7/bin/gradle --no-daemon -q assembleDebug 2>&1 | grep -E 'error|FAILED|BUILD' | head -20
+/opt/gradle-8.7/bin/gradle --no-daemon -q assembleDebug > /tmp/gradle.log 2>&1
+grep -E 'error|FAILED|BUILD' /tmp/gradle.log | head -20
+if grep -qE 'error:|FAILED' /tmp/gradle.log; then echo "GRADLE HAD ERRORS"; rc=1; fi
+[ -s /tmp/gradle.log ] && { echo '--- gradle.log ---'; tail -15 /tmp/gradle.log; }
 ls -la app/build/outputs/apk/debug/app-debug.apk 2>/dev/null || { echo "APK MISSING"; rc=1; }
 
 echo "=== [4/4] APK sanity checks ==="
@@ -65,8 +68,8 @@ if [ -f "$APK" ]; then
   # the static loader must actually be in the dex, otherwise the lib is never loaded on device
   rm -f /tmp/tt/apk/*.dex 2>/dev/null; mkdir -p /tmp/tt/apk
   (cd /tmp/tt/apk && unzip -o -q "$APK" "*.dex")
-  cat /tmp/tt/apk/*.dex | grep -a -q "tinyasr_jni" && echo "PASS dex calls loadLibrary(tinyasr_jni)" || { echo "FAIL dex has no tinyasr_jni loadLibrary call"; rc=1; }
-  cat /tmp/tt/apk/*.dex | grep -a -q "loadLibrary" || { echo "FAIL no loadLibrary call in dex"; rc=1; }
+  grep -a -q "tinyasr_jni" /tmp/tt/apk/*.dex && echo "PASS dex calls loadLibrary(tinyasr_jni)" || { echo "FAIL dex has no tinyasr_jni loadLibrary call"; rc=1; }
+  grep -a -q "loadLibrary" /tmp/tt/apk/*.dex || { echo "FAIL no loadLibrary call in dex"; rc=1; }
   AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt 2>/dev/null | tail -1)
   if [ -n "$AAPT" ]; then
     PERMS=$("$AAPT" dump badging "$APK" | grep "uses-permission" | grep -v RECORD_AUDIO || true)

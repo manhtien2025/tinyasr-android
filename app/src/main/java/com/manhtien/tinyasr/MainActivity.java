@@ -41,6 +41,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
@@ -59,6 +60,7 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE = 2;
     private static final int REQ_TXT = 3;
     private static final int REQ_SRT = 4;
+    private static final int REQ_MODEL = 5;
 
     // languages offered in the UI: label, tinyasr lang code, model pack asset file
     private static final String[] LANG_LABELS = {"Tiếng Việt", "English"};
@@ -90,11 +92,14 @@ public class MainActivity extends Activity {
     private volatile boolean cancelled = false;
     private volatile boolean recording = false;
     private int activeLang = 0;                            // recording: language of the running session
+    private volatile int fileLang = 0;                     // file job: language of the current window
     private int sessSegMark = 0, sessCharMark = 0;         // transcript marks at the start of the running live session
     private volatile int pendingLang = -1;                 // recording: switch requested by tinylid at next boundary
 
     // ---------- transcript state ----------
     private TranscriptStore store;
+    private TranslateManager tm;
+    private Button trBtn, quickBtn;                        // translation chip + quick translate
     private TranscriptStore.Doc doc;                       // current document (live or file job)
     private final Object txtLock = new Object();
     private final StringBuilder committed = new StringBuilder();
@@ -112,13 +117,38 @@ public class MainActivity extends Activity {
 
     private String exportBody = null;
 
+    // quick translate: short push-to-talk translation
+    private volatile boolean quickRec = false;
+    private volatile boolean quickBusy = false;
+    private volatile boolean pendingQuickPerm = false;
+    private long lastAutoRender = 0;
+    private AudioRecord quickRecord;
+    private volatile Thread quickThread;
+    private final List<byte[]> quickChunks = new ArrayList<>();
+    private TranslateManager.Listener tmListener;
+    private String partialTrSeg = null, partialTr = null;   // streaming translation shown live
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(0xFF0B1026);
         getWindow().setNavigationBarColor(0xFF0A1826);
 
-        store = new TranscriptStore(new File(getFilesDir(), "transcripts"));
+        TinyApp app = (TinyApp) getApplication();
+        store = app.store;
+        tm = app.tm;
+        tmListener = new TranslateManager.Listener() {
+            @Override public void onEngineChanged() { refreshTrUi(); autoQueueCurrent(); }
+            @Override public void onDocChanged(TranscriptStore.Doc d) {
+                if (d == doc) { partialTrSeg = null; partialTr = null; render("", true); }
+                refreshTrUi();
+            }
+            @Override public void onPartial(TranscriptStore.Doc d, String firstSegId, String soFar) {
+                if (d == doc) { partialTrSeg = firstSegId; partialTr = soFar; render("", true); }
+            }
+        };
+        tm.setListener(tmListener);
+        if (tm.enabled() && tm.hasModel()) tm.ensureLoaded();
 
         final int MATCH = FrameLayout.LayoutParams.MATCH_PARENT;
         final int WRAP = FrameLayout.LayoutParams.WRAP_CONTENT;
@@ -222,6 +252,27 @@ public class MainActivity extends Activity {
         row.addView(langBtn, lpl);
         col.addView(row, lpRow);
 
+        // ---- translation row: chip + quick translate ----
+        LinearLayout trow = new LinearLayout(this);
+        trow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        trlp.topMargin = GlassUi.dp(this, 10);
+
+        trBtn = new Button(this);
+        styleButton(trBtn, 13f);
+        trBtn.setText("Dịch: Tắt");
+        trBtn.setBackground(GlassUi.glassPill(this, false));
+        trow.addView(trBtn, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 46), 1.4f));
+
+        quickBtn = new Button(this);
+        styleButton(quickBtn, 13f);
+        quickBtn.setText("Dịch nhanh");
+        quickBtn.setBackground(GlassUi.glassPill(this, false));
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 46), 1f);
+        qlp.leftMargin = GlassUi.dp(this, 10);
+        trow.addView(quickBtn, qlp);
+        col.addView(trow, trlp);
+
         // ---- transcript glass card ----
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -266,6 +317,8 @@ public class MainActivity extends Activity {
         recBtn.setOnClickListener(v -> toggleRecord());
         fileBtn.setOnClickListener(v -> pickFile());
         langBtn.setOnClickListener(v -> showLangDialog());
+        trBtn.setOnClickListener(v -> onTrChipClick());
+        quickBtn.setOnClickListener(v -> toggleQuickTranslate());
         histBtn.setOnClickListener(v -> showHistory());
         saveTxtBtn.setOnClickListener(v -> exportDoc(doc, false));
         saveSrtBtn.setOnClickListener(v -> exportDoc(doc, true));
@@ -277,7 +330,7 @@ public class MainActivity extends Activity {
         });
         clearBtn.setOnClickListener(v -> {
             if (busy) return;
-            if (doc != null) store.save(doc);
+            if (doc != null) { tm.abortDoc(doc); store.save(doc); }
             store.flush();
             doc = null;
             synchronized (txtLock) {
@@ -489,6 +542,15 @@ public class MainActivity extends Activity {
                 }
                 selIdx = want;
                 status("Sẵn sàng · " + langsLabel() + ".");
+                if (want.length < 2 && tm.enabled()) {
+                    tm.setEnabled(false);
+                    ui(() -> {
+                        refreshTrUi();
+                        status("Đã tắt dịch: chỉ dịch được ở chế độ Song ngữ (Việt + Anh).");
+                    });
+                } else {
+                    ui(this::refreshTrUi);
+                }
             } catch (Throwable t) {
                 status("Lỗi đổi ngôn ngữ: " + t);
             } finally {
@@ -512,6 +574,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (busy) return;
+        if (quickRec || quickBusy) { status("Đang Dịch nhanh — chờ xong đã."); return; }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
             return;
@@ -523,8 +586,13 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_MIC) {
-            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) startRecording();
-            else status("Chưa có quyền micro.");
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                if (pendingQuickPerm) { pendingQuickPerm = false; toggleQuickTranslate(); }
+                else startRecording();
+            } else {
+                pendingQuickPerm = false;
+                status("Chưa có quyền micro.");
+            }
         }
     }
 
@@ -668,6 +736,7 @@ public class MainActivity extends Activity {
 
     private void pickFile() {
         if (!engineReady || busy) return;
+        if (quickRec || quickBusy) { status("Đang Dịch nhanh — chờ xong đã."); return; }
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
@@ -683,6 +752,8 @@ public class MainActivity extends Activity {
             transcribeUri(data.getData());
         } else if ((requestCode == REQ_TXT || requestCode == REQ_SRT) && data != null && data.getData() != null) {
             writeExport(data.getData());
+        } else if (requestCode == REQ_MODEL && data != null && data.getData() != null) {
+            importModel(data.getData());
         }
     }
 
@@ -770,6 +841,7 @@ public class MainActivity extends Activity {
                         long end = chooseCut(raf, start, total);
                         float[] pcm = readFloats(raf, start, end);
                         int li = sel.length >= 2 ? pickLang(pcm, sel) : sel[0];
+                        fileLang = li;
                         fh = Native.fileNew(modelFor(li), LANG_CODES[li]);
                         final long handle = fh;
                         final double base = start / 16000.0;
@@ -802,6 +874,7 @@ public class MainActivity extends Activity {
                 if (wasCancelled) {
                     status("Đã huỷ tác vụ. Phần văn bản đã xong được giữ lại trong Lịch sử.");
                 }
+                autoQueueCurrent();
                 releaseModelIfDestroyed();
             }
         }, "tinyasr-file").start();
@@ -1083,22 +1156,24 @@ public class MainActivity extends Activity {
                 // tinyasr's replace covers only the running session, never earlier sessions in this doc
                 if (sessCharMark <= committed.length()) committed.setLength(sessCharMark);
                 if (doc != null) {
-                    int cut = Math.min(sessSegMark, doc.segs.size());
-                    while (doc.segs.size() > cut) doc.segs.remove(doc.segs.size() - 1);
+                    synchronized (doc) {
+                        int cut = Math.min(sessSegMark, doc.segs.size());
+                        while (doc.segs.size() > cut) doc.segs.remove(doc.segs.size() - 1);
+                    }
                 }
                 pendingNewline = false;
             }
             boolean nl = false;
             if (t.startsWith("\n") || t.equals("\n")) {
                 if (committed.length() > 0 && committed.charAt(committed.length() - 1) != '\n') committed.append('\n');
-                if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
+                if (doc != null) synchronized (doc) { doc.segs.add(new TranscriptStore.Seg("\n", 0, 0)); }
                 t = t.substring(1).trim();
                 nl = true;
             }
             if (!t.isEmpty()) {
                 if (pendingNewline && committed.length() > 0) {
                     committed.append('\n');
-                    if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
+                    if (doc != null) synchronized (doc) { doc.segs.add(new TranscriptStore.Seg("\n", 0, 0)); }
                 }
                 pendingNewline = false;
                 if (committed.length() > 0) {
@@ -1109,14 +1184,17 @@ public class MainActivity extends Activity {
                 if (doc != null) {
                     double s = span[0] >= 0 ? base + span[0] : 0;
                     double e = span[1] >= 0 ? base + span[1] : 0;
-                    doc.segs.add(new TranscriptStore.Seg(t, s, e));
-                    doc.duration = Math.max(doc.duration, base + Math.max(livePushed / 16000.0, e - base));
+                    synchronized (doc) {
+                        doc.segs.add(newSeg(t, s, e, activeLang));
+                        doc.duration = Math.max(doc.duration, base + Math.max(livePushed / 16000.0, e - base));
+                    }
                 }
             }
             partial = "";
             renderLocked();
         }
         if (doc != null) store.save(doc);
+        if (doc != null && tm.enabled()) tm.enqueue(doc);
     }
 
     private void appendPiece(String text, double s, double e) {
@@ -1125,7 +1203,7 @@ public class MainActivity extends Activity {
         synchronized (txtLock) {
             if (text.equals("\n")) {
                 if (committed.length() > 0 && committed.charAt(committed.length() - 1) != '\n') committed.append('\n');
-                if (doc != null) doc.segs.add(new TranscriptStore.Seg("\n", 0, 0));
+                if (doc != null) synchronized (doc) { doc.segs.add(new TranscriptStore.Seg("\n", 0, 0)); }
                 changed = true;
             } else {
                 if (committed.length() > 0) {
@@ -1133,12 +1211,29 @@ public class MainActivity extends Activity {
                     if (last != '\n' && last != ' ') committed.append(' ');
                 }
                 committed.append(text.trim());
-                if (doc != null) doc.segs.add(new TranscriptStore.Seg(text.trim(), s, e));
+                if (doc != null) synchronized (doc) { doc.segs.add(newSeg(text.trim(), s, e, fileLang)); }
                 changed = true;
             }
             renderLocked();
         }
         if (changed && doc != null) store.save(doc);
+        if (changed && doc != null && tm.enabled()) tm.enqueue(doc);
+        if (changed) {
+            long now = System.currentTimeMillis();
+            if (now - lastAutoRender >= 140) { lastAutoRender = now; render("", false); }
+        }
+    }
+
+    /** Seg for a piece of ASR output, stamped for translation when the feature is on. */
+    private TranscriptStore.Seg newSeg(String text, double s, double e, int langIdx) {
+        TranscriptStore.Seg g = new TranscriptStore.Seg(text, s, e);
+        if ("\n".equals(text)) return g;
+        if (langIdx >= 0 && langIdx < LANG_CODES.length) g.srcLang = LANG_CODES[langIdx];
+        if (tm.enabled() && g.srcLang != null && !g.srcLang.isEmpty()) {
+            g.dstLang = LANG_CODES[langIdx == 0 ? 1 : 0];
+            g.trState = TranscriptStore.ST_PENDING;
+        }
+        return g;
     }
 
     private void renderLocked() { /* display is pushed by render() below */ }
@@ -1150,6 +1245,27 @@ public class MainActivity extends Activity {
     }
 
     private String buildDisplay(String cursor) {
+        final TranscriptStore.Doc d = doc;
+        if (d != null && bilingualExport(d)) {
+            StringBuilder sb = new StringBuilder();
+            List<TranscriptStore.Seg> copy;
+            synchronized (d) { copy = new ArrayList<>(d.segs); }
+            String prevState = null;
+            for (TranscriptStore.Seg g : copy) {
+                appendSegDisplay(sb, g, prevState);
+                prevState = g.trState;
+            }
+            if (!partial.isEmpty()) {
+                appendSep(sb);
+                sb.append(partial);
+            }
+            if (cursor != null && cursor.length() > 0 && (sb.length() > 0 || recording)) {
+                appendSep(sb);
+                sb.append(cursor);
+            }
+            String display = sb.toString().trim();
+            return display.isEmpty() ? "Văn bản sẽ hiện ở đây." : display;
+        }
         StringBuilder sb = new StringBuilder(committed);
         if (!partial.isEmpty()) {
             if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append(' ');
@@ -1159,6 +1275,38 @@ public class MainActivity extends Activity {
         String display = sb.toString();
         if (display.isEmpty()) display = "Văn bản sẽ hiện ở đây.";
         return display;
+    }
+
+    /** Bilingual view: every sentence piece followed by its translated line, when there is one. */
+    private void appendSegDisplay(StringBuilder sb, TranscriptStore.Seg g, String prevState) {
+        if (g.text == null || g.text.isEmpty()) return;
+        if ("\n".equals(g.text)) {
+            if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') sb.append('\n');
+            return;
+        }
+        appendSep(sb);
+        sb.append(g.text.trim());
+        String st = g.trState == null ? "(off)" : g.trState;
+        if (g.hasTr()) {
+            sb.append("\n↳ ").append(g.tr.trim());
+        } else if (partialTr != null && g.id != null && g.id.equals(partialTrSeg)) {
+            sb.append("\n↳ ").append(partialTr.trim());
+        } else if (TranscriptStore.ST_RUNNING.equals(st) && !TranscriptStore.ST_RUNNING.equals(prevState)) {
+            sb.append("\n↳ …");
+        } else if (TranscriptStore.ST_FAILED.equals(st)) {
+            sb.append("\n↳ (lỗi dịch)");
+        }
+    }
+
+    /** Whitespace between blocks; a translated line forces the next piece onto a new line. */
+    private static void appendSep(StringBuilder sb) {
+        if (sb.length() == 0) return;
+        char last = sb.charAt(sb.length() - 1);
+        if (last == '\n') return;
+        int nl = sb.lastIndexOf("\n");
+        String line = sb.substring(nl + 1);
+        if (line.startsWith("↳ ")) { sb.append('\n'); return; }
+        if (last != ' ') sb.append(' ');
     }
 
     private void pushDisplay(final String display) {
@@ -1175,6 +1323,374 @@ public class MainActivity extends Activity {
         return s.replaceAll(" ([,.!?;:…])", "$1").replaceAll(" {2,}", " ");
     }
 
+    // ---------- translation: UI glue, model picker, quick translate ----------
+
+    private boolean bilingual() { return selIdx != null && selIdx.length >= 2; }
+
+    /** Translations are visible/exported when Dịch is on or the task already carries some. */
+    private boolean bilingualExport(TranscriptStore.Doc d) {
+        return d != null && (tm.enabled() || d.hasAnyTr());
+    }
+
+    private String chipStateText() {
+        String st = tm.state();
+        if (!tm.enabled()) return "Tắt";
+        if (TranslateManager.ST_LOADING.equals(st)) return "Đang nạp…";
+        if (TranslateManager.ST_READY.equals(st)) return "Sẵn sàng " + (tm.backend().isEmpty() ? "?" : tm.backend());
+        if (TranslateManager.ST_ERROR.equals(st)) return "Lỗi model";
+        return "thiếu model";
+    }
+
+    private void refreshTrUi() {
+        runOnUiThread(() -> {
+            if (trBtn == null) return;
+            String label = "Dịch: " + chipStateText();
+            TranscriptStore.Doc d = doc;
+            if (d != null && tm.enabled()) {
+                int done, total;
+                synchronized (d) { done = d.countDone(); total = d.countTranslatable(); }
+                if (total > 0) label += " " + done + "/" + total;
+            }
+            trBtn.setText(label);
+            trBtn.setBackground(GlassUi.glassPill(this, tm.enabled()));
+            if (quickBtn != null && !quickRec) quickBtn.setText("Dịch nhanh");
+        });
+    }
+
+    private void autoQueueCurrent() {
+        TranscriptStore.Doc d = doc;
+        if (d == null || !tm.enabled() || !TranslateManager.ST_READY.equals(tm.state())) return;
+        tm.enqueue(d);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (tmListener != null) tm.setListener(tmListener);
+        refreshTrUi();
+        if (tm.enabled() && tm.hasModel()) {
+            tm.ensureLoaded();
+            autoQueueCurrent();
+        }
+    }
+
+    private void onTrChipClick() {
+        if (busy) { status("Đang ghi/xử lý — thử lại khi xong."); return; }
+        if (!bilingual()) {
+            status("Chỉ dịch được ở chế độ Song ngữ (Việt + Anh) — bấm Ngôn ngữ để chọn.");
+            return;
+        }
+        if (!tm.hasModel()) {
+            showModelDialog();
+            return;
+        }
+        if (!tm.enabled()) {
+            tm.setEnabled(true);
+            TranscriptStore.Doc d = doc;
+            if (d != null) {
+                store.markPending(d);
+                stampPendingLangs(d);
+                tm.enqueue(d);
+            }
+            render("", true);
+            refreshTrUi();
+            status("Đã bật dịch — " + chipStateText() + ".");
+        } else {
+            showTrDialog();
+        }
+    }
+
+    /** Older segs may carry no dstLang: fill it from a known srcLang (never guess unknown). */
+    private void stampPendingLangs(TranscriptStore.Doc d) {
+        synchronized (d) {
+            for (TranscriptStore.Seg g : d.segs) {
+                if (!g.translatable() || g.hasTr()) continue;
+                if (g.srcLang == null || g.srcLang.isEmpty()) continue;
+                if (g.dstLang == null || g.dstLang.isEmpty()) g.dstLang = "vi".equals(g.srcLang) ? "en" : "vi";
+            }
+            store.save(d);
+        }
+    }
+
+    private void showModelDialog() {
+        new AlertDialog.Builder(this)
+                .setTitle("Cần model dịch (.litertlm)")
+                .setMessage("App không nhúng model và không dùng mạng.\n\n"
+                        + "1. Tải gemma-4-E2B-it.litertlm (≈2.6 GB) về máy.\n"
+                        + "2. Bấm “Chọn file model…” rồi chọn đúng file .litertlm.\n"
+                        + "3. App copy vào bộ nhớ riêng (cần trống ≈2.6 GB).\n\n"
+                        + "Chưa có model thì nhận dạng vẫn chạy bình thường.")
+                .setPositiveButton("Chọn file model…", (dg, w) -> pickModelFile())
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void pickModelFile() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        startActivityForResult(i, REQ_MODEL);
+    }
+
+    private void importModel(Uri uri) {
+        status("Đang copy model…");
+        tm.importModel(uri, new TranslateManager.CopyCb() {
+            @Override public void onProgress(int pct) { ui(() -> status("Đang copy model… " + pct + "%")); }
+            @Override public void onDone(boolean ok, String err) {
+                ui(() -> {
+                    if (!ok) status("Lỗi copy model: " + err);
+                    else status("Đã lưu model (" + (tm.modelBytes() / (1024 * 1024)) + " MB).");
+                    if (ok && tm.enabled()) tm.ensureLoaded();
+                    refreshTrUi();
+                });
+            }
+        });
+    }
+
+    private void showTrDialog() {
+        final String[] items = {
+                "Dịch tiếp các câu còn thiếu",
+                "Dịch lại các câu lỗi",
+                "Đổi file model…",
+                "Tắt dịch",
+                "Xoá model (giải phóng ~2.6 GB)"};
+        new AlertDialog.Builder(this)
+                .setTitle("Dịch · " + chipStateText())
+                .setItems(items, (dg, which) -> {
+                    if (which == 0) resumeTranslation();
+                    else if (which == 1) retryFailed();
+                    else if (which == 2) pickModelFile();
+                    else if (which == 3) disableTranslation();
+                    else confirmDeleteModel();
+                })
+                .setNegativeButton("Đóng", null)
+                .show();
+    }
+
+    private void resumeTranslation() {
+        TranscriptStore.Doc d = doc;
+        int n = 0;
+        if (d != null) {
+            synchronized (d) {
+                for (TranscriptStore.Seg g : d.segs) {
+                    if (!g.translatable() || g.hasTr()) continue;
+                    if ("vi".equals(g.srcLang) || "en".equals(g.srcLang)) {
+                        if (g.dstLang == null || g.dstLang.isEmpty())
+                            g.dstLang = "vi".equals(g.srcLang) ? "en" : "vi";
+                        if (!TranscriptStore.ST_PENDING.equals(g.trState)
+                                && !TranscriptStore.ST_RUNNING.equals(g.trState)) {
+                            g.trState = TranscriptStore.ST_PENDING;
+                            n++;
+                        }
+                    }
+                }
+                store.save(d);
+            }
+            tm.enqueue(d);
+        }
+        status(d == null ? "Chưa có văn bản."
+                : (n > 0 ? "Đã đưa " + n + " đoạn vào hàng đợi dịch." : "Không còn đoạn nào cần dịch."));
+        refreshTrUi();
+    }
+
+    private void retryFailed() {
+        TranscriptStore.Doc d = doc;
+        if (d == null) return;
+        int n = 0;
+        synchronized (d) {
+            for (TranscriptStore.Seg g : d.segs) {
+                if (g.translatable() && TranscriptStore.ST_FAILED.equals(g.trState)) {
+                    g.trState = TranscriptStore.ST_PENDING;
+                    n++;
+                }
+            }
+            if (n > 0) store.save(d);
+        }
+        if (n > 0) tm.enqueue(d);
+        status(n > 0 ? "Dịch lại " + n + " đoạn lỗi." : "Không có đoạn lỗi.");
+        refreshTrUi();
+    }
+
+    private void disableTranslation() {
+        tm.setEnabled(false);
+        if (doc != null) store.markOff(doc);
+        partialTr = null;
+        partialTrSeg = null;
+        render("", true);
+        refreshTrUi();
+        status("Đã tắt dịch.");
+    }
+
+    private void confirmDeleteModel() {
+        new AlertDialog.Builder(this)
+                .setTitle("Xoá model dịch?")
+                .setMessage("Sẽ tắt Dịch và xoá file model khỏi bộ nhớ app (bản dịch đã có được giữ)."
+                        + " Cần chọn lại file .litertlm để dùng tiếp.")
+                .setPositiveButton("Xoá", (dg, w) -> {
+                    tm.deleteModel();
+                    if (doc != null) store.markOff(doc);
+                    partialTr = null;
+                    partialTrSeg = null;
+                    render("", true);
+                    refreshTrUi();
+                    status("Đã xoá model.");
+                })
+                .setNegativeButton("Huỷ", null)
+                .show();
+    }
+
+    // ---------- quick translate (hold-to-talk, ≤ 30 s) ----------
+
+    private void toggleQuickTranslate() {
+        if (quickBusy) return;
+        if (busy || recording) { status("Đang ghi/xử lý — đóng tác vụ hiện tại trước."); return; }
+        if (!bilingual()) { status("Dịch nhanh cần chế độ Song ngữ (Việt + Anh)."); return; }
+        if (!tm.hasModel()) { showModelDialog(); return; }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            pendingQuickPerm = true;
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, REQ_MIC);
+            return;
+        }
+        if (!TranslateManager.ST_READY.equals(tm.state())) {
+            if (TranslateManager.ST_ERROR.equals(tm.state())) tm.resetEngineError();
+            else tm.ensureLoaded();
+            status("Model dịch chưa sẵn sàng (" + chipStateText() + "), thử lại sau khi nạp xong.");
+            return;
+        }
+        if (!quickRec) startQuickRec(); else stopQuickRec();
+    }
+
+    private void startQuickRec() {
+        try {
+            int min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT);
+            final AudioRecord rec = new AudioRecord(MediaRecorder.AudioSource.MIC, 16000,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(4096, min * 2));
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                rec.release();
+                status("Không mở được micro.");
+                return;
+            }
+            quickRecord = rec;
+            synchronized (quickChunks) { quickChunks.clear(); }
+            quickRec = true;
+            rec.startRecording();
+            quickBtn.setText("Dừng…");
+            status("Đang nghe… (tối đa 30 giây)");
+            final long t0 = System.currentTimeMillis();
+            quickThread = new Thread(() -> {
+                byte[] buf = new byte[3200];
+                long lastTick = 0;
+                boolean tooLong = false;
+                while (quickRec) {
+                    int n;
+                    try { n = rec.read(buf, 0, buf.length); } catch (Throwable t) { break; }
+                    if (n <= 0) continue;
+                    synchronized (quickChunks) { quickChunks.add(Arrays.copyOf(buf, n)); }
+                    long now = System.currentTimeMillis();
+                    if (now - t0 >= 30000) { tooLong = true; break; }
+                    if (now - lastTick >= 400) {
+                        lastTick = now;
+                        final int sec = (int) ((now - t0) / 1000);
+                        ui(() -> { if (quickRec) quickBtn.setText("Dừng " + sec + "s"); });
+                    }
+                }
+                if (tooLong) ui(() -> { status("Tối đa 30 giây — dừng ghi."); stopQuickRec(); });
+            }, "quick-rec");
+            quickThread.start();
+        } catch (Throwable t) {
+            quickRec = false;
+            quickBtn.setText("Dịch nhanh");
+            status("Lỗi micro: " + t.getMessage());
+        }
+    }
+
+    /** Stop capture, build the WAV, hand it to the engine (result arrives on the UI thread). */
+    private void stopQuickRec() {
+        if (!quickRec) return;
+        quickRec = false;
+        try { quickRecord.stop(); } catch (Throwable ignored) {}
+        quickBusy = true;
+        quickBtn.setText("Đang dịch…");
+        quickBtn.setBackground(GlassUi.glassPill(this, true));
+        status("Đang nghe lại và dịch…");
+        final Thread th = quickThread;
+        quickThread = null;
+        new Thread(() -> {
+            try { if (th != null) th.join(1500); } catch (InterruptedException ignored) {}
+            byte[] pcm;
+            int bytes = 0;
+            synchronized (quickChunks) {
+                for (byte[] c : quickChunks) bytes += c.length;
+                pcm = new byte[bytes];
+                int off = 0;
+                for (byte[] c : quickChunks) { System.arraycopy(c, 0, pcm, off, c.length); off += c.length; }
+                quickChunks.clear();
+            }
+            final AudioRecord rec = quickRecord;
+            quickRecord = null;
+            if (rec != null) { try { rec.release(); } catch (Throwable ignored) {} }
+            if (bytes < 3200) {
+                ui(() -> finishQuick(null, "Đoạn ghi quá ngắn."));
+                return;
+            }
+            String src = "";
+            String dst = LANG_CODES[1];
+            if (selIdx != null && selIdx.length >= 2) {
+                src = LANG_CODES[selIdx[1]];
+                dst = LANG_CODES[selIdx[0]];
+            }
+            tm.translateAudio(wavFromPcm(pcm, 16000), src, dst, (text, err) -> ui(() -> finishQuick(text, err)));
+        }, "quick-stop").start();
+    }
+
+    private void finishQuick(String text, String err) {
+        quickBusy = false;
+        if (quickBtn != null) {
+            quickBtn.setBackground(GlassUi.glassPill(this, false));
+            quickBtn.setText("Dịch nhanh");
+        }
+        if (err != null || text == null || text.trim().isEmpty()) {
+            status("Dịch nhanh lỗi: " + (err == null ? "không nghe rõ" : err));
+            return;
+        }
+        // a quick result is a task of its own: save it to history right away
+        TranscriptStore.Doc d = store.create("quick", "", LANG_CODES[0] + "+" + LANG_CODES[1]);
+        synchronized (d) {
+            d.segs.add(new TranscriptStore.Seg(text.trim(), 0, 0));
+        }
+        store.save(d);
+        doc = d;
+        synchronized (txtLock) {
+            committed.setLength(0);
+            committed.append(text.trim());
+            partial = "";
+        }
+        render("", true);
+        refreshTrUi();
+        status("Đã dịch nhanh và lưu vào Lịch sử.");
+    }
+
+    private static byte[] wavFromPcm(byte[] pcm, int rate) {
+        int len = pcm.length;
+        ByteBuffer b = ByteBuffer.allocate(44 + len).order(ByteOrder.LITTLE_ENDIAN);
+        b.put("RIFF".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(36 + len);
+        b.put("WAVE".getBytes(StandardCharsets.US_ASCII));
+        b.put("fmt ".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(16);
+        b.putShort((short) 1);
+        b.putShort((short) 1);
+        b.putInt(rate);
+        b.putInt(rate * 2);
+        b.putShort((short) 2);
+        b.putShort((short) 16);
+        b.put("data".getBytes(StandardCharsets.US_ASCII));
+        b.putInt(len);
+        b.put(pcm);
+        return b.array();
+    }
+
     // ---------- export ----------
 
     private void exportDoc(TranscriptStore.Doc d, boolean srt) {
@@ -1184,7 +1700,8 @@ public class MainActivity extends Activity {
         }
         final String body;
         synchronized (d) {
-            body = srt ? TranscriptStore.toSrt(d) : TranscriptStore.textOf(d.segs);
+            boolean bi = bilingualExport(d);
+            body = srt ? TranscriptStore.toSrt(d, bi) : TranscriptStore.toTxt(d, bi);
         }
         if (body.trim().isEmpty()) {
             status("Chưa có văn bản để xuất.");
@@ -1256,7 +1773,7 @@ public class MainActivity extends Activity {
 
         ScrollView sv = new ScrollView(this);
         TextView body = new TextView(this);
-        body.setText(TranscriptStore.textOf(d.segs));
+        body.setText(TranscriptStore.textOf(d, bilingualExport(d)));
         body.setTextSize(14f);
         body.setTextIsSelectable(true);
         body.setPadding(0, GlassUi.dp(this, 8), 0, GlassUi.dp(this, 8));
@@ -1267,10 +1784,14 @@ public class MainActivity extends Activity {
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
+        Button open = smallPill("Mở");
         Button et = smallPill("Xuất .txt");
         Button es = smallPill("Xuất .srt");
         Button del = smallPill("Xoá");
-        row.addView(et, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f));
+        row.addView(open, new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 0.8f));
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f);
+        l1.leftMargin = GlassUi.dp(this, 6);
+        row.addView(et, l1);
         LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, GlassUi.dp(this, 42), 1f);
         l2.leftMargin = GlassUi.dp(this, 6);
         row.addView(es, l2);
@@ -1281,9 +1802,12 @@ public class MainActivity extends Activity {
 
         final AlertDialog dlg = new AlertDialog.Builder(this).setView(box)
                 .setNegativeButton("Đóng", null).create();
+        open.setOnClickListener(v -> { dlg.dismiss(); openDoc(d); });
         et.setOnClickListener(v -> { dlg.dismiss(); exportDoc(d, false); });
         es.setOnClickListener(v -> { dlg.dismiss(); exportDoc(d, true); });
         del.setOnClickListener(v -> {
+            tm.forget(d);
+            if (doc == d) tm.abortDoc(d);
             store.flush();
             store.delete(d.id);
             if (doc == d) {
@@ -1302,6 +1826,23 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void openDoc(TranscriptStore.Doc d) {
+        if (busy) { status("Đang xử lý — không mở task khác lúc này."); return; }
+        if (doc != null && doc != d) { store.save(doc); tm.abortDoc(doc); }
+        doc = d;
+        synchronized (txtLock) {
+            committed.setLength(0);
+            committed.append(TranscriptStore.textOf(d, false));
+            partial = "";
+        }
+        partialTr = null;
+        partialTrSeg = null;
+        tm.enqueue(d);   // marks nothing by itself; drains pending segs if Dịch is on
+        render("", true);
+        refreshTrUi();
+        status("Đã mở task: " + d.title);
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
@@ -1311,7 +1852,7 @@ public class MainActivity extends Activity {
         paused = false;
         if (doc != null) store.save(doc);
         store.flush();
-        store.shutdown();
+        tm.setListener(null);
         lidExec.shutdownNow();
         // If a record/file/language worker is still running it holds the models; that worker frees them
         // from its own finally block (releaseModelIfDestroyed) once it has released its handles.

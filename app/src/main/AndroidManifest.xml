@@ -5,6 +5,7 @@
     <!-- No INTERNET permission: everything runs on the device. -->
 
     <application
+        android:name=".TinyApp"
         android:label="TinyASR"
         android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
