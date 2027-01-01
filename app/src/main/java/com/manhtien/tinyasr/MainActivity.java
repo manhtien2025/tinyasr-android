@@ -68,6 +68,9 @@ public class MainActivity extends Activity {
     // languages offered in the UI: label, tinyasr lang code, model pack asset file
     private static final String[] LANG_LABELS = {"Tiếng Việt", "English", "Tiếng Trung", "Tiếng Nhật", "Tiếng Hàn"};
     private static final String[] LANG_CODES = {"vi", "en", "zh-Hans", "ja", "ko"};
+    private static final String[] LANG_SHORT = {"Việt", "Anh", "Trung", "Nhật", "Hàn"};
+    private static final String[] PAIR_LABELS = {
+            "Song ngữ Việt–Anh", "Song ngữ Việt–Trung", "Song ngữ Việt–Nhật", "Song ngữ Việt–Hàn"};
     private static final String[] LANG_MODELS = {"vi.tzf", "en-ru-uk.tzf", "zh.tzf", "ja.tzf", "ko.tzf"};
 
     // ---------- UI ----------
@@ -401,14 +404,35 @@ public class MainActivity extends Activity {
 
     private String langButtonText() {
         int[] sel = selFromChecked();
-        if (sel.length >= 2) return "Ngôn ngữ · Song ngữ";
+        if (sel.length >= 2) return "Ngôn ngữ · " + LANG_SHORT[sel[0]] + "–" + LANG_SHORT[sel[1]];
         if (sel.length == 1) return "Ngôn ngữ · " + LANG_LABELS[sel[0]];
         return "Ngôn ngữ · Tiếng Việt";
     }
 
     private String langsLabel() {
-        if (selIdx.length >= 2) return "Song ngữ Việt–Anh";
+        if (selIdx.length >= 2) return "Song ngữ " + LANG_SHORT[selIdx[0]] + "–" + LANG_SHORT[selIdx[1]];
         return LANG_LABELS[selIdx[0]];
+    }
+
+    /** The other half of the current bilingual pair for language idx (vi ↔ one of en/zh/ja/ko). */
+    private String otherOf(int langIdx) {
+        int[] sel = selIdx;
+        if (sel != null) for (int i : sel) if (i != langIdx) return LANG_CODES[i];
+        return "en";
+    }
+
+    /** Index in LANG_CODES for a language code ("" or unknown → -1). */
+    private int langIndex(String code) {
+        if (code == null || code.isEmpty()) return -1;
+        for (int i = 0; i < LANG_CODES.length; i++) if (LANG_CODES[i].equalsIgnoreCase(code)) return i;
+        if ("zh".equalsIgnoreCase(code)) return 2;
+        return -1;
+    }
+
+    /** Target code for a seg written in src (the partner of the current pair). */
+    private String dstForCode(String src) {
+        int i = langIndex(src);
+        return i < 0 ? "vi" : otherOf(i);
     }
 
     private void initEngine() {
@@ -514,23 +538,25 @@ public class MainActivity extends Activity {
 
     private void showLangDialog() {
         if (busy) return;
-        int cur = 0;
-        for (int i = 0; i < langSel.length; i++) if (langSel[i]) { cur = i; break; }
+        final String[] items = new String[LANG_LABELS.length + PAIR_LABELS.length];
+        System.arraycopy(LANG_LABELS, 0, items, 0, LANG_LABELS.length);
+        System.arraycopy(PAIR_LABELS, 0, items, LANG_LABELS.length, PAIR_LABELS.length);
+        int cur = selIdx.length >= 2 ? LANG_LABELS.length + (selIdx[1] - 1) : selIdx[0];
         final int[] pick = {cur};
         new AlertDialog.Builder(this)
-                .setTitle("Ngôn ngữ nhận dạng")
-                .setSingleChoiceItems(LANG_LABELS, cur, (d, which) -> pick[0] = which)
+                .setTitle("Ngôn ngữ / cặp song ngữ")
+                .setSingleChoiceItems(items, cur, (d, which) -> pick[0] = which)
                 .setPositiveButton("Áp dụng", (d, w) -> {
                     boolean[] b = new boolean[LANG_LABELS.length];
-                    b[pick[0]] = true;
+                    if (pick[0] < LANG_LABELS.length) {
+                        b[pick[0]] = true;
+                    } else {
+                        b[0] = true;
+                        b[pick[0] - LANG_LABELS.length + 1] = true;
+                    }
                     applyLangs(b);
                 })
                 .setNegativeButton("Huỷ", null)
-                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> {
-                    boolean[] bi = new boolean[LANG_LABELS.length];
-                    bi[0] = true; bi[1] = true;
-                    applyLangs(bi);
-                })
                 .show();
     }
 
@@ -541,8 +567,8 @@ public class MainActivity extends Activity {
             status("Phải chọn ít nhất một ngôn ngữ.");
             return;
         }
-        if (n > 1 && !(n == 2 && checked[0] && checked[1])) {
-            status("Chỉ chọn 1 ngôn ngữ, hoặc Song ngữ Việt + Anh (dịch chỉ chạy với cặp này).");
+        if (n > 1 && !(n == 2 && checked[0])) {
+            status("Chỉ chọn 1 ngôn ngữ, hoặc một cặp song ngữ Việt + Anh/Trung/Nhật/Hàn.");
             return;
         }
         boolean same = true;
@@ -576,7 +602,7 @@ public class MainActivity extends Activity {
                     tm.setEnabled(false);
                     ui(() -> {
                         refreshTrUi();
-                        status("Đã tắt dịch: chỉ dịch được ở chế độ Song ngữ (Việt + Anh).");
+                        status("Đã tắt dịch: chỉ dịch được ở chế độ song ngữ.");
                     });
                 } else {
                     ui(this::refreshTrUi);
@@ -1266,7 +1292,7 @@ public class MainActivity extends Activity {
         if ("\n".equals(text)) return g;
         if (langIdx >= 0 && langIdx < LANG_CODES.length) g.srcLang = LANG_CODES[langIdx];
         if (tm.enabled() && g.srcLang != null && !g.srcLang.isEmpty()) {
-            g.dstLang = LANG_CODES[langIdx == 0 ? 1 : 0];
+            g.dstLang = otherOf(langIdx);
             g.trState = TranscriptStore.ST_PENDING;
         }
         return g;
@@ -1419,7 +1445,7 @@ public class MainActivity extends Activity {
     private void onTrChipClick() {
         if (busy) { status("Đang ghi/xử lý — thử lại khi xong."); return; }
         if (!bilingual()) {
-            status("Chỉ dịch được ở chế độ Song ngữ (Việt + Anh) — chọn Song ngữ rồi bấm Áp dụng.");
+            status("Chỉ dịch được ở chế độ song ngữ — chọn cặp Việt + Anh/Trung/Nhật/Hàn rồi bấm Áp dụng.");
             showLangDialog();
             return;
         }
@@ -1449,7 +1475,7 @@ public class MainActivity extends Activity {
             for (TranscriptStore.Seg g : d.segs) {
                 if (!g.translatable() || g.hasTr()) continue;
                 if (g.srcLang == null || g.srcLang.isEmpty()) continue;
-                if (g.dstLang == null || g.dstLang.isEmpty()) g.dstLang = "vi".equals(g.srcLang) ? "en" : "vi";
+                if (g.dstLang == null || g.dstLang.isEmpty()) g.dstLang = dstForCode(g.srcLang);
             }
             store.save(d);
         }
@@ -1600,9 +1626,10 @@ public class MainActivity extends Activity {
             synchronized (d) {
                 for (TranscriptStore.Seg g : d.segs) {
                     if (!g.translatable() || g.hasTr()) continue;
-                    if ("vi".equals(g.srcLang) || "en".equals(g.srcLang)) {
+                    int si = langIndex(g.srcLang);
+                    if (si >= 0) {
                         if (g.dstLang == null || g.dstLang.isEmpty())
-                            g.dstLang = "vi".equals(g.srcLang) ? "en" : "vi";
+                            g.dstLang = otherOf(si);
                         if (!TranscriptStore.ST_PENDING.equals(g.trState)
                                 && !TranscriptStore.ST_RUNNING.equals(g.trState)) {
                             g.trState = TranscriptStore.ST_PENDING;
@@ -1687,7 +1714,7 @@ public class MainActivity extends Activity {
     private void toggleQuickTranslate() {
         if (quickBusy) return;
         if (busy || recording) { status("Đang ghi/xử lý — đóng tác vụ hiện tại trước."); return; }
-        if (!bilingual()) { status("Dịch nhanh cần chế độ Song ngữ (Việt + Anh)."); return; }
+        if (!bilingual()) { status("Dịch nhanh cần chọn cặp song ngữ (Việt + Anh/Trung/Nhật/Hàn)."); return; }
         if (!tm.hasModel()) { showModelDialog(); return; }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingQuickPerm = true;
@@ -1777,15 +1804,16 @@ public class MainActivity extends Activity {
                 ui(() -> finishQuick(null, "Đoạn ghi quá ngắn."));
                 return;
             }
-            String src = "";
-            String dst = LANG_CODES[1];
-            if (selIdx != null && selIdx.length >= 2) {
-                src = LANG_CODES[selIdx[1]];
-                dst = LANG_CODES[selIdx[0]];
+            String src = LANG_CODES[1];
+            String dst = LANG_CODES[0];
+            if (bilingual()) {
+                int foreign = selIdx[1];
+                src = LANG_CODES[foreign];
+                dst = LANG_CODES[0];
                 int det = quickDetectLang(pcm);
-                if (det >= 0 && det != selIdx[1]) {
+                if (det >= 0) {
                     src = LANG_CODES[det];
-                    dst = LANG_CODES[det == selIdx[0] ? selIdx[1] : selIdx[0]];
+                    dst = LANG_CODES[det == foreign ? 0 : foreign];
                 }
             }
             tm.translateAudio(wavFromPcm(pcm, 16000), src, dst, (text, err) -> ui(() -> finishQuick(text, err)));
@@ -1805,7 +1833,8 @@ public class MainActivity extends Activity {
                 short s = (short) ((pcm[2 * i] & 0xff) | (pcm[2 * i + 1] << 8));
                 f[i] = s / 32768f;
             }
-            String r = Native.lidDetect(h, f, n, "vi,en");
+            String r = Native.lidDetect(h, f, n,
+                    bilingual() ? LANG_CODES[selIdx[0]] + "," + LANG_CODES[selIdx[1]] : "vi,en");
             if (r == null) return -1;
             String[] parts = r.split("\\|");
             float p = parts.length > 1 ? Float.parseFloat(parts[1]) : 0f;
@@ -1828,7 +1857,8 @@ public class MainActivity extends Activity {
             return;
         }
         // a quick result is a task of its own: save it to history right away
-        TranscriptStore.Doc d = store.create("quick", "", LANG_CODES[0] + "+" + LANG_CODES[1]);
+        TranscriptStore.Doc d = store.create("quick", "",
+                bilingual() ? LANG_CODES[selIdx[0]] + "+" + LANG_CODES[selIdx[1]] : LANG_CODES[0]);
         synchronized (d) {
             d.segs.add(new TranscriptStore.Seg(text.trim(), 0, 0));
         }

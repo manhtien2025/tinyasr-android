@@ -62,6 +62,15 @@ public class Test {
                 long t1 = System.currentTimeMillis();
                 String r3 = Native.lidDetect(l, pcm, n, "en,vi");
                 System.out.println("LID_MS=" + (System.currentTimeMillis() - t1) + " r=" + r3);
+                // extra pairs: a[6],a[7] = wav path, candidate list -> LIDX
+                for (int i = 6; i + 1 < a.length; i += 2) {
+                    byte[] w = Files.readAllBytes(Path.of(a[i]));
+                    int nn = (w.length - 44) / 2;
+                    ByteBuffer wb = ByteBuffer.wrap(w, 44, nn * 2).order(ByteOrder.LITTLE_ENDIAN);
+                    float[] wp = new float[nn];
+                    for (int k = 0; k < nn; k++) wp[k] = wb.getShort() / 32768f;
+                    System.out.println("LIDX " + a[i] + " cands=" + a[i + 1] + " -> " + Native.lidDetect(l, wp, nn, a[i + 1]));
+                }
                 Native.lidFree(l);
             }
         }

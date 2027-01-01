@@ -338,8 +338,10 @@ final class TranslateManager {
                     }
                     group.add(s);
                     u.ids.add(s.id);
-                    if (text.length() > 0) text.append(' ');
-                    text.append(s.text.trim());
+                    String piece = s.text.trim();
+                    if (text.length() > 0 && !(isCjkChar(text.charAt(text.length() - 1))
+                            || (piece.length() > 0 && isCjkChar(piece.charAt(0))))) text.append(' ');
+                    text.append(piece);
                     if (endsSentence(text) || text.length() >= 240) break;
                     j++;
                 }
@@ -351,6 +353,12 @@ final class TranslateManager {
             }
         }
         return null;
+    }
+
+    /** Han, kana, hangul, CJK punctuation: run together with no space. */
+    private static boolean isCjkChar(char c) {
+        return (c >= 0x3000 && c <= 0x9FFF) || (c >= 0xAC00 && c <= 0xD7AF)
+                || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFF00 && c <= 0xFFEF);
     }
 
     private static boolean endsSentence(CharSequence s) {

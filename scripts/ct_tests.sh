@@ -41,11 +41,17 @@ if javac -d /tmp/tt/classes "$JAVA_DIR/Native.java" /tmp/Test.java; then
     | cut -c1-300
   # fail if HOST_JNI_OK missing
   cd /tmp/tt
+  LIDARGS=()
+  [ -f /tmp/tt/zh_stt.wav ] && LIDARGS+=(/tmp/tt/zh_stt.wav "vi,zh-Hans")
+  [ -f /tmp/tt/ja_stt.wav ] && LIDARGS+=(/tmp/tt/ja_stt.wav "vi,ja")
+  [ -f /tmp/tt/ko_stt.wav ] && LIDARGS+=(/tmp/tt/ko_stt.wav "vi,ko")
+  [ -f /tmp/tt/vi_stt.wav ] && LIDARGS+=(/tmp/tt/vi_stt.wav "vi,zh-Hans")
   OUT=$(java -Djava.library.path=/tmp/tt/hostlib -cp /tmp/tt/classes com.manhtien.tinyasr.Test \
     /opt/build/out/libtinyasr_jni_host.so /tmp/tt/en-ru-uk.tzf /tmp/tt/silero_vad.onnx \
-    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav /tmp/tt/tinylid.bin 2>/dev/null)
+    "$APP/app/src/main/assets/models/tinypar.tpar" /tmp/tt/t.wav /tmp/tt/tinylid.bin "${LIDARGS[@]}" 2>/dev/null)
   echo "$OUT" | grep -q HOST_JNI_OK && echo "JNI_SMOKE_OK" || { echo "JNI_SMOKE_FAILED"; rc=1; }
   echo "$OUT" | grep -q "^LID=en" && echo "LID_EN_OK" || { echo "LID_EN_FAILED"; rc=1; }
+  echo "$OUT" | grep "^LIDX " || true
 else
   echo "JNI TEST COMPILE FAILED"; rc=1
 fi

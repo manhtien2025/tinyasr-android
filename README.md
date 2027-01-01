@@ -7,12 +7,13 @@ Không có quyền INTERNET trong manifest: model, VAD, bộ tách câu và mode
 ## Tính năng
 - **Ghi âm trực tiếp** (16 kHz mono float từ `AudioRecord`) → phụ đề thời gian thực, chữ tự ổn định khi hết câu.
 - **Chọn file** (m4a, wav, mp3, mp4/webm có audio track…) → giải mã bằng `MediaCodec`, resample về 16 kHz, xuất văn bản có timestamp.
-- **Chọn ngôn ngữ, có chế độ song ngữ**: Tiếng Việt (`vi.tzf`, WER 6.8% FLEURS), English/Russian/Ukrainian (`en-ru-uk.tzf`), **Tiếng Trung** (`zh.tzf`, zh-Hans), **Tiếng Nhật** (`ja.tzf`), **Tiếng Hàn** (`ko.tzf`), hoặc **Song ngữ Việt + Anh** — nhận diện ngôn ngữ tự động bằng `tinylid` (theo từng cửa sổ 25 s khi xử lý file; với ghi âm trực tiếp thì tự chuyển session ở ranh giới câu khi ngôn ngữ nói đổi).
+- **Chọn ngôn ngữ, có chế độ song ngữ**: Tiếng Việt (`vi.tzf`, WER 6.8% FLEURS), English/Russian/Ukrainian (`en-ru-uk.tzf`), **Tiếng Trung** (`zh.tzf`, zh-Hans), **Tiếng Nhật** (`ja.tzf`), **Tiếng Hàn** (`ko.tzf`), hoặc **Song ngữ Việt + Anh/Trung/Nhật/Hàn** — nhận diện ngôn ngữ tự động bằng `tinylid` (theo từng cửa sổ 25 s khi xử lý file; với ghi âm trực tiếp thì tự chuyển session ở ranh giới câu khi ngôn ngữ nói đổi).
 - **Xử lý file có thanh tiến trình, Tạm dừng / Tiếp tục và Huỷ**: tiến trình 0–100% (giải mã 0–15%, nhận dạng cuốn chiếu theo cửa sổ ~25 s cắt ở chỗ im lặng nhất), tạm dừng/huỷ kiểm tra liên tục trong vòng lặp; huỷ giữ lại phần đã nhận dạng.
 - **Tự lưu liên tục**: mỗi đoạn văn bản commit xong được ghi ngay xuống `filesDir/transcripts/<id>.txt` (ghi file tạm rồi rename, có thread ghi riêng), tắt app giữa chừng không mất dữ liệu.
 - **Xuất file**: `.txt` (văn bản thuần) hoặc `.srt` (phụ đề có timestamp, lấy từ thời gian từng từ/đoạn) qua hộp thoại "Lưu thành" của hệ thống.
 - **Lịch sử task cũ**: dialog Lịch sử liệt kê các lần ghi âm và file đã xử lý (kèm ngôn ngữ, thời lượng, đoạn mở đầu); xem lại nội dung, xuất lại .txt/.srt, hoặc xoá.
-- **Dịch câu-bằng-câu (v1.4)**: chip `Dịch: Tắt/Bật` trên hàng nút, nút `Dịch nhanh` (giữ → nói ≤30 s → nhận bản dịch), `Dịch tiếp các câu còn thiếu`, `Dịch lại các câu lỗi`, đổi/xoá file model. Xem mục [Dịch](#dịch-cần-model-litertlm) bên dưới.
+- **Chọn cặp song ngữ**: dialog Ngôn ngữ liệt kê 5 ngôn ngữ đơn + 4 cặp song ngữ (Việt–Anh/Trung/Nhật/Hàn).
+- **Dịch câu-bằng-câu (v1.4; thêm cặp Trung/Nhật/Hàn ở v1.6)**: chip `Dịch: Tắt/Bật` trên hàng nút, nút `Dịch nhanh` (giữ → nói ≤30 s → nhận bản dịch), `Dịch tiếp các câu còn thiếu`, `Dịch lại các câu lỗi`, đổi/xoá file model. Xem mục [Dịch](#dịch-cần-model-litertlm) bên dưới.
 - **Xuất song ngữ**: `.txt` / `.srt` có 2 dòng mỗi cue (gốc + bản dịch) khi bật Dịch.
 - Model STT nằm trong APK assets, lần đầu chạy được giải nén sang `filesDir` (không cần mạng). Model dịch `.litertlm` **không** nằm trong APK — chọn file một lần qua SAF, app copy vào `filesDir/models/`.
 - Luồng suy luận được ghim vào nhân CPU "big" theo `cpu_capacity` (theo khuyến cáo của tinyasr.h cho Android).
@@ -23,7 +24,7 @@ Không có quyền INTERNET trong manifest: model, VAD, bộ tách câu và mode
 - Dùng: bật chip `Dịch` → hộp thoại hiện sẵn link tải (bấm **Chép link** / **Mở link**) → tải file về máy → bấm **Chọn file model…** → chọn đúng file `.litertlm` đã tải → app copy vào bộ nhớ riêng (cần trống ≈2.5 GB). Chưa có model thì nhận dạng vẫn chạy bình thường.
 - Dịch chạy sau khi câu chốt: `TranslateWorker` (1 thread, app-scope) quét các đoạn `PENDING` → mỗi câu một `Conversation` mới (stateless, temperature 0, max 256 token) → ghi bản dịch vào đúng `seg.id` → UI hiện 2 dòng gốc/dịch. Trạng thái dịch (`PENDING/RUNNING/DONE/FAILED/OFF`) lưu trong chính file transcript nên tắt app vẫn dịch tiếp được.
 - Backend: GPU (OpenCL) khi có, tự fallback CPU. LiteRT-LM ghim phiên bản **0.19.1** (bản 0.20.1/0.21.0 biên dịch bằng Java 25 → không dùng được với JDK 21).
-- Chỉ dịch được cặp **Việt ↔ Anh** (chế độ Song ngữ). Chọn 1 ngôn ngữ thì nút Dịch bị khoá.
+- Dịch chạy ở chế độ Song ngữ, hỗ trợ 4 cặp: **Việt ↔ Anh, Việt ↔ Trung (zh-Hans), Việt ↔ Nhật, Việt ↔ Hàn** (cả chiều xuôi và ngược, tự nhận chiều nói bằng `tinylid`). Chọn 1 ngôn ngữ thì nút Dịch bị khoá.
 
 ## Kiến trúc
 - `app/src/main/jni/tinyasr_jni.c` — cầu JNI: `Native.load/sessionNew/sessionPush/sessionFinish/fileNew/filePush/fileNext/...`
