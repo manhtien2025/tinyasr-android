@@ -144,6 +144,7 @@ public class MainActivity extends Activity {
             @Override public void onEngineChanged() {
                 refreshTrUi();
                 autoQueueCurrent();
+                if (TranslateManager.ST_READY.equals(tm.state()) && tm.enabled()) autoRetryFailed();
                 if (TranslateManager.ST_ERROR.equals(tm.state()))
                     status("Lỗi nạp model dịch — bấm chip Dịch để xem chi tiết.");
             }
@@ -1585,6 +1586,23 @@ public class MainActivity extends Activity {
         status(d == null ? "Chưa có văn bản."
                 : (n > 0 ? "Đã đưa " + n + " đoạn vào hàng đợi dịch." : "Không còn đoạn nào cần dịch."));
         refreshTrUi();
+    }
+
+    /** When the engine becomes ready, put previously failed sentences back in the queue once. */
+    private void autoRetryFailed() {
+        TranscriptStore.Doc d = doc;
+        if (d == null || TranslateManager.hasPending(d)) return;
+        int n = 0;
+        synchronized (d) {
+            for (TranscriptStore.Seg g : d.segs) {
+                if (g.translatable() && TranscriptStore.ST_FAILED.equals(g.trState)) {
+                    g.trState = TranscriptStore.ST_PENDING;
+                    n++;
+                }
+            }
+            if (n > 0) store.save(d);
+        }
+        if (n > 0) tm.enqueue(d);
     }
 
     private void retryFailed() {

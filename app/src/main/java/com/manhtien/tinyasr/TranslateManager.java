@@ -369,13 +369,28 @@ final class TranslateManager {
             return cancelled[0];
         };
         try {
-            String tr;
-            synchronized (engineLock) {
-                if (!enabled || abortActive) throw new TranslateEngine.Cancelled();
-                tr = engine.translate(u.text, u.srcLang, u.dstLang, cancel, soFar -> {
-                    Listener l = listener;
-                    if (l != null) ui.post(() -> l.onPartial(u.doc, u.firstSegId, soFar));
-                });
+            String tr = null;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
+                    synchronized (engineLock) {
+                        if (!enabled || abortActive) throw new TranslateEngine.Cancelled();
+                        tr = engine.translate(u.text, u.srcLang, u.dstLang, cancel, soFar -> {
+                            Listener l = listener;
+                            if (l != null) ui.post(() -> l.onPartial(u.doc, u.firstSegId, soFar));
+                        });
+                    }
+                    break;
+                } catch (Throwable t) {
+                    // GPU engine may initialize fine and only fail on first use (e.g. no OpenCL):
+                    // reopen the model on CPU and retry the same sentence once.
+                    if (attempt == 0 && "GPU".equals(engine.backendName())
+                            && TranslateEngine.isGpuUnavailable(t)) {
+                        boolean ok;
+                        synchronized (engineLock) { ok = engine.useCpuOnly(); }
+                        if (ok) { notifyEngine(); continue; }
+                    }
+                    throw t;
+                }
             }
             if (tr == null || tr.trim().isEmpty()) throw new IllegalStateException("bản dịch rỗng");
             synchronized (lock) {
@@ -402,9 +417,22 @@ final class TranslateManager {
         if (!ST_READY.equals(state)) { cb.onResult(null, "model chưa sẵn sàng"); return; }
         new Thread(() -> {
             try {
-                String out;
-                synchronized (engineLock) {
-                    out = engine.translateAudio(wav, srcCode, dstCode, "", null, null);
+                String out = null;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    try {
+                        synchronized (engineLock) {
+                            out = engine.translateAudio(wav, srcCode, dstCode, "", null, null);
+                        }
+                        break;
+                    } catch (Throwable t) {
+                        if (attempt == 0 && "GPU".equals(engine.backendName())
+                                && TranslateEngine.isGpuUnavailable(t)) {
+                            boolean ok;
+                            synchronized (engineLock) { ok = engine.useCpuOnly(); }
+                            if (ok) { notifyEngine(); continue; }
+                        }
+                        throw t;
+                    }
                 }
                 if (out == null || out.trim().isEmpty()) cb.onResult(null, "không nghe rõ");
                 else cb.onResult(out.trim(), null);

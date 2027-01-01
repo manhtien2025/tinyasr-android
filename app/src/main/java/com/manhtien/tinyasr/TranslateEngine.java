@@ -42,6 +42,27 @@ final class TranslateEngine {
     private String backend = "";
     private String lastError = "";
     private Conversation current;
+    private String modelPathSaved;
+    private File cacheDirSaved;
+    private static int sOpenCl = -1;
+
+    /** Some phones ship no libOpenCL.so: LiteRT GPU then fails on first use, not at initialize(). */
+    static synchronized boolean hasOpenCl() {
+        if (sOpenCl < 0) {
+            boolean ok = false;
+            try {
+                System.loadLibrary("OpenCL");
+                ok = true;
+            } catch (Throwable ignored) {}
+            sOpenCl = ok ? 1 : 0;
+        }
+        return sOpenCl == 1;
+    }
+
+    static boolean isGpuUnavailable(Throwable t) {
+        String m = t == null ? "" : String.valueOf(t.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        return m.contains("opencl") || m.contains("gpu") || m.contains("accelerator");
+    }
 
     static String langName(String code) {
         if ("vi".equals(code)) return "Vietnamese";
@@ -69,21 +90,44 @@ final class TranslateEngine {
     synchronized boolean load(String modelPath, File cacheDir) {
         close();
         lastError = "";
-        try {
-            open(modelPath, cacheDir, true);
-            backend = "GPU";
-            return true;
-        } catch (Throwable gpuErr) {
-            close();
+        modelPathSaved = modelPath;
+        cacheDirSaved = cacheDir;
+        String gpuWhy = null;
+        if (hasOpenCl()) {
             try {
-                open(modelPath, cacheDir, false);
-                backend = "CPU";
+                open(modelPath, cacheDir, true);
+                backend = "GPU";
                 return true;
-            } catch (Throwable cpuErr) {
-                lastError = oneLine(gpuErr) + " | CPU: " + oneLine(cpuErr);
+            } catch (Throwable gpuErr) {
+                gpuWhy = oneLine(gpuErr);
                 close();
-                return false;
             }
+        } else {
+            gpuWhy = "bỏ qua: máy không có OpenCL (chỉ CPU)";
+        }
+        try {
+            open(modelPath, cacheDir, false);
+            backend = "CPU";
+            return true;
+        } catch (Throwable cpuErr) {
+            lastError = "GPU: " + gpuWhy + " | CPU: " + oneLine(cpuErr);
+            close();
+            return false;
+        }
+    }
+
+    /** GPU path loaded but failed at first use: reopen the model on CPU only. */
+    synchronized boolean useCpuOnly() {
+        if (modelPathSaved == null || "CPU".equals(backend)) return engine != null && "CPU".equals(backend);
+        close();
+        try {
+            open(modelPathSaved, cacheDirSaved, false);
+            backend = "CPU";
+            return true;
+        } catch (Throwable t) {
+            lastError = "CPU: " + oneLine(t);
+            close();
+            return false;
         }
     }
 
