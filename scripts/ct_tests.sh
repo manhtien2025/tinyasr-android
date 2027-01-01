@@ -62,6 +62,11 @@ echo "=== [4/4] APK sanity checks ==="
 APK=$APP/app/build/outputs/apk/debug/app-debug.apk
 if [ -f "$APK" ]; then
   unzip -l "$APK" | grep -q "lib/arm64-v8a/libtinyasr_jni.so" && echo "PASS apk contains lib/arm64-v8a/libtinyasr_jni.so" || { echo "FAIL missing native lib in APK"; rc=1; }
+  # jniLibs is not synced from the Mac: a stale .so silently ships (missing lidLoad => UnsatisfiedLinkError on device)
+  SYMS=$(nm -D "$APP/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so" 2>/dev/null || true)
+  for s in load sessionNew fileNew lidLoad lidDetect; do
+    grep -q "Java_com_manhtien_tinyasr_Native_${s}\$" <<< "$SYMS" && echo "PASS arm64 lib exports Native.${s}" || { echo "FAIL arm64 lib missing Native.${s} — run build_native.sh and copy out/libtinyasr_jni.so"; rc=1; }
+  done
   for m in vi.tzf en-ru-uk.tzf silero_vad.onnx tinylid.bin tinypar.tpar; do
     unzip -l "$APK" | grep -q "assets/models/$m" && echo "PASS apk contains models/$m" || { echo "FAIL missing models/$m"; rc=1; }
   done

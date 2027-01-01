@@ -47,7 +47,9 @@ curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/
 curl -L -O https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinypar.tpar.gz
 curl -L -O https://raw.githubusercontent.com/dkaraush/tinyasr/main/models/tinylid.bin.gz
 for f in *.gz; do gzip -dc "$f" > "${f%.gz}" && rm "$f"; done
-# 2) native lib (xem scripts/build_native.sh) → app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so
+# 2) native lib: scripts/build_native.sh (trong CT112) → copy /opt/build/out/libtinyasr_jni.so
+#    vào app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so — sửa tinyasr_jni.c thì PHẢI build lại,
+#    vì run_tests.sh không sync thư mục jniLibs (lib cũ sẽ thiếu symbol → UnsatisfiedLinkError)
 # 3) ./gradlew assembleDebug
 ```
 

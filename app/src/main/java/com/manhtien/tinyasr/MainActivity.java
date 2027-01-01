@@ -510,7 +510,7 @@ public class MainActivity extends Activity {
                 .setMultiChoiceItems(LANG_LABELS, checked, (d, which, isChecked) -> checked[which] = isChecked)
                 .setPositiveButton("Áp dụng", (d, w) -> applyLangs(checked))
                 .setNegativeButton("Huỷ", null)
-                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> { langSel[0] = true; langSel[1] = true; applyLangs(langSel.clone()); })
+                .setNeutralButton("Song ngữ (Việt + Anh)", (d, w) -> applyLangs(new boolean[]{true, true}))
                 .show();
     }
 
@@ -520,13 +520,16 @@ public class MainActivity extends Activity {
             return;
         }
         boolean same = checked[0] == langSel[0] && checked[1] == langSel[1];
+        if (same) return;
         langSel[0] = checked[0];
         langSel[1] = checked[1];
-        ui(() -> langBtn.setText(langButtonText()));
-        if (same) return;
-        if (!engineReady || busy) return;
-        busy = true;
         final int[] want = selFromChecked();
+        // Keep the active engine selection in lock-step with the button: bilingual()/Dịch reads selIdx.
+        selIdx = want;
+        ui(() -> { langBtn.setText(langButtonText()); refreshTrUi(); });
+        if (busy) { status("Đã chọn " + langsLabel() + " — áp dụng từ việc kế tiếp."); return; }
+        if (!engineReady) { status("Đã chọn " + langsLabel() + " — model sẽ nạp khi bắt đầu."); return; }
+        busy = true;
         status("Đang chuẩn bị ngôn ngữ…");
         new Thread(() -> {
             try {
@@ -540,7 +543,6 @@ public class MainActivity extends Activity {
                         }
                     }
                 }
-                selIdx = want;
                 status("Sẵn sàng · " + langsLabel() + ".");
                 if (want.length < 2 && tm.enabled()) {
                     tm.setEnabled(false);
@@ -1377,7 +1379,8 @@ public class MainActivity extends Activity {
     private void onTrChipClick() {
         if (busy) { status("Đang ghi/xử lý — thử lại khi xong."); return; }
         if (!bilingual()) {
-            status("Chỉ dịch được ở chế độ Song ngữ (Việt + Anh) — bấm Ngôn ngữ để chọn.");
+            status("Chỉ dịch được ở chế độ Song ngữ (Việt + Anh) — chọn Song ngữ rồi bấm Áp dụng.");
+            showLangDialog();
             return;
         }
         if (!tm.hasModel()) {
@@ -1639,9 +1642,39 @@ public class MainActivity extends Activity {
             if (selIdx != null && selIdx.length >= 2) {
                 src = LANG_CODES[selIdx[1]];
                 dst = LANG_CODES[selIdx[0]];
+                int det = quickDetectLang(pcm);
+                if (det >= 0 && det != selIdx[1]) {
+                    src = LANG_CODES[det];
+                    dst = LANG_CODES[det == selIdx[0] ? selIdx[1] : selIdx[0]];
+                }
             }
             tm.translateAudio(wavFromPcm(pcm, 16000), src, dst, (text, err) -> ui(() -> finishQuick(text, err)));
         }, "quick-stop").start();
+    }
+
+    /** Spoken language of a quick clip (PCM 16-bit mono 16 kHz) via tinylid; -1 when unsure. */
+    private int quickDetectLang(byte[] pcm) {
+        try {
+            int n = pcm.length / 2;
+            if (n < 16000) return -1;
+            long h = lid;
+            if (h == 0) { ensureLid(); h = lid; }
+            if (h == 0) return -1;
+            float[] f = new float[n];
+            for (int i = 0; i < n; i++) {
+                short s = (short) ((pcm[2 * i] & 0xff) | (pcm[2 * i + 1] << 8));
+                f[i] = s / 32768f;
+            }
+            String r = Native.lidDetect(h, f, n, "vi,en");
+            if (r == null) return -1;
+            String[] parts = r.split("\\|");
+            float p = parts.length > 1 ? Float.parseFloat(parts[1]) : 0f;
+            if (p < 0.60f) return -1;
+            for (int i = 0; i < LANG_CODES.length; i++) {
+                if (LANG_CODES[i].equalsIgnoreCase(parts[0])) return i;
+            }
+        } catch (Throwable ignored) {}
+        return -1;
     }
 
     private void finishQuick(String text, String err) {
